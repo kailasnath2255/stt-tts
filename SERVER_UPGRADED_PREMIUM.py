@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Premium STT-TTS Voice Agent Server (RTX 3060 Optimized)
-- IndicBART LLM for superior Hindi/English conversation
+- IndicBART SLM (Small Language Model) for superior Hindi/English conversation
 - Supports Hindi/English/Hinglish natively
 - XTTS v2 TTS for Hindi/English/Hinglish speech
 - Whisper STT for multilingual transcription
@@ -180,7 +180,7 @@ app = FastAPI(
 # Global model instances - Track errors
 startup_errors = []
 print("\n🔥 Loading PREMIUM models (RTX 3060 optimized)...")
-print("   Using MT5-Base (multilingual: Hindi/English/Hinglish)")
+print("   Using IndicBART SLM (Small Language Model: Hindi/English/Hinglish)")
 print("   This may take 2-3 minutes on first run...\n")
 
 # WHISPER - STT
@@ -192,21 +192,21 @@ except Exception as e:
     print(f"  ❌ Whisper failed: {e}")
     whisper_model = None
 
-# MT5-BASE LLM - Optimized for multilingual (Hindi/English/Hinglish)
+# IndicBART SLM (Small Language Model) - Optimized for multilingual (Hindi/English/Hinglish)
 # CHANGED: Using IndicBART instead of MT5-base (MT5 is translation model, not conversational)
 # IndicBART is specifically designed for Hindi/English generation and instruction-following
-llm_type = "indicbart"
-print("  Loading IndicBART (Multilingual Hindi/English Instruction Model)...")
+slm_type = "indicbart"
+print("  Loading IndicBART (Multilingual Hindi/English SLM)...")
 print("    Model: ai4bharat/IndicBART")
 print("    Memory: float16 (~1.5GB VRAM on RTX 3060)")
 print("    Why: Specifically designed for Hindi/English generation, instruction-tunable")
 
-llm_model = None
-llm_tokenizer = None
+slm_model = None
+slm_tokenizer = None
 
 try:
     # Use IndicBART for better Hindi/English conversational responses
-    llm_model_name = "ai4bharat/IndicBART"
+    slm_model_name = "ai4bharat/IndicBART"
     cache_dir = "/workspace/voice-agent/app/model_cache"
     
     # CLEAR MODEL CACHE FIRST - BEFORE loading (fixes corrupted downloads)
@@ -221,8 +221,8 @@ try:
     
     print("    📥 Loading tokenizer...")
     # Load tokenizer WITHOUT timeout, use_fast=False for MT5/IndicBART compatibility
-    llm_tokenizer = AutoTokenizer.from_pretrained(
-        llm_model_name, 
+    slm_tokenizer = AutoTokenizer.from_pretrained(
+        slm_model_name, 
         trust_remote_code=True,
         use_fast=False,  # CRITICAL: MT5/IndicBART have issues with fast tokenizer
         cache_dir=cache_dir
@@ -233,8 +233,8 @@ try:
     print(f"    ⚠️  GPU: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'}")
     
     # Load model WITHOUT timeout parameter
-    llm_model = AutoModelForSeq2SeqLM.from_pretrained(
-        llm_model_name,
+    slm_model = AutoModelForSeq2SeqLM.from_pretrained(
+        slm_model_name,
         torch_dtype=torch.float16,
         device_map="auto",
         trust_remote_code=True,
@@ -242,11 +242,11 @@ try:
         cache_dir=cache_dir
     )
     
-    print("  ✅ IndicBART loaded successfully (float16, ~1.5GB VRAM)")
+    print("  ✅ IndicBART SLM loaded successfully (float16, ~1.5GB VRAM)")
     print("     Superior Hindi/English instruction-following support! 🇮🇳🇺🇸")
     
 except Exception as e:
-    error_msg = f"\n{'🔴'*20}\n❌ MT5-BASE LOADING FAILED!\n{'🔴'*20}\n"
+    error_msg = f"\n{'🔴'*20}\n❌ SLM LOADING FAILED!\n{'🔴'*20}\n"
     error_msg += f"Error Type: {type(e).__name__}\n"
     error_msg += f"Error Message: {str(e)}\n"
     
@@ -257,14 +257,14 @@ except Exception as e:
     startup_errors.append(error_msg)
     
     # Log to file
-    logging.error(f"MT5-Base failed: {type(e).__name__}: {str(e)}")
+    logging.error(f"SLM loading failed: {type(e).__name__}: {str(e)}")
     logging.error(tb)
     
     # Also print immediately
     print(error_msg)
     
-    llm_model = None
-    llm_tokenizer = None
+    slm_model = None
+    slm_tokenizer = None
 
 # XTTS V2 TTS - MULTILINGUAL (Hindi, English, Hinglish)
 tts_model_type = None  # Track which TTS model loaded
@@ -305,9 +305,9 @@ LANGUAGE_TTS_MAP = {
 # ============================================================================
 
 def generate_with_indicbart(prompt: str, input_language: str = "en", max_length: int = 300) -> str:
-    """Generate text using IndicBART with proper language tokens"""
+    """Generate text using IndicBART SLM with proper language tokens"""
     try:
-        if llm_tokenizer is None or llm_model is None:
+        if slm_tokenizer is None or slm_model is None:
             return prompt
         
         # IndicBART uses language tags: <2hi> for Hindi, <2en> for English
@@ -322,12 +322,12 @@ def generate_with_indicbart(prompt: str, input_language: str = "en", max_length:
         formatted_prompt = f"{lang_token} {prompt}"
         
         # Tokenize
-        inputs = llm_tokenizer(formatted_prompt, return_tensors="pt", max_length=512, truncation=True)
+        inputs = slm_tokenizer(formatted_prompt, return_tensors="pt", max_length=512, truncation=True)
         inputs = {k: v.to("cuda" if torch.cuda.is_available() else "cpu") for k, v in inputs.items()}
         
         # Generate with optimized parameters
         with torch.no_grad():
-            outputs = llm_model.generate(
+            outputs = slm_model.generate(
                 **inputs,
                 max_length=max_length,
                 min_length=50,
@@ -340,7 +340,7 @@ def generate_with_indicbart(prompt: str, input_language: str = "en", max_length:
                 num_beams=3
             )
         
-        response = llm_tokenizer.decode(outputs[0], skip_special_tokens=True).strip()
+        response = slm_tokenizer.decode(outputs[0], skip_special_tokens=True).strip()
         
         # Ensure valid response
         if not response or len(response) < 10:
@@ -354,7 +354,7 @@ def generate_with_indicbart(prompt: str, input_language: str = "en", max_length:
         return response
     
     except Exception as e:
-        print(f"IndicBART generation error: {e}")
+        print(f"IndicBART SLM generation error: {e}")
         import traceback
         traceback.print_exc()
         if input_language == "hi":
@@ -499,25 +499,25 @@ async def health():
     """Health check with model status"""
     # Detailed diagnostics
     whisper_status = "✅ Loaded" if whisper_model is not None else "❌ NOT LOADED"
-    llm_status = "✅ Loaded" if (llm_model is not None and llm_tokenizer is not None) else "❌ NOT LOADED"
+    slm_status = "✅ Loaded" if (slm_model is not None and slm_tokenizer is not None) else "❌ NOT LOADED"
     tts_status = f"✅ {tts_model_type}" if tts is not None else "❌ NOT LOADED"
     
     print(f"\n📊 HEALTH CHECK:")
     print(f"   Whisper: {whisper_status}")
-    print(f"   MT5-Base: {llm_status}")
+    print(f"   IndicBART SLM: {slm_status}")
     print(f"   TTS: {tts_status}\n")
     
     return {
         "status": "ok",
-        "version": "2.2 MT5-Base Optimized",
+        "version": "2.2 IndicBART SLM Optimized",
         "cuda_available": torch.cuda.is_available(),
         "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "None",
         "models_loaded": {
             "whisper": whisper_model is not None,
             "whisper_status": whisper_status,
-            "llm": llm_model is not None and llm_tokenizer is not None,
-            "llm_status": llm_status,
-            "llm_model": "MT5-Base (Multilingual + Semantic Language Detection)",
+            "slm": slm_model is not None and slm_tokenizer is not None,
+            "slm_status": slm_status,
+            "slm_model": "IndicBART (Multilingual Small Language Model + Semantic Language Detection)",
             "tts": tts is not None,
             "tts_status": tts_status,
             "tts_type": tts_model_type
@@ -525,10 +525,10 @@ async def health():
         "language_support": {
             "input": ["Hindi", "English", "Hinglish", "50+ languages"],
             "output": ["Hindi", "English", "Hinglish", "50+ languages"],
-            "model": "MT5-Base (multilingual)",
-            "memory": "float16 (~900MB VRAM)",
+            "model": "IndicBART SLM (multilingual)",
+            "memory": "float16 (~1.5GB VRAM)",
             "improvements": [
-                "3x better Hindi support than Flan-T5",
+                "Efficient SLM for Hindi/English generation",
                 "Proper Hinglish detection",
                 "Language propagation throughout pipeline",
                 "Semantic language detection with langdetect"
@@ -539,16 +539,16 @@ async def health():
 
 @app.post("/process_text")
 async def process_text(text: str):
-    """Text → LLM → Text (MT5-Base multilingual)"""
-    if llm_model is None:
-        raise HTTPException(status_code=500, detail="LLM not loaded")
+    """Text → SLM → Text (IndicBART multilingual)"""
+    if slm_model is None:
+        raise HTTPException(status_code=500, detail="SLM not loaded")
     
     try:
         response = generate_with_indicbart(text, max_length=400)
         return {
             "input": text,
             "response": response,
-            "model": "IndicBART (Multilingual Instruction-Following)"
+            "model": "IndicBART (Multilingual Small Language Model)"
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Processing failed: {str(e)}")
@@ -556,16 +556,16 @@ async def process_text(text: str):
 @app.post("/process_audio")
 async def process_audio(file: UploadFile = File(...)):
     """
-    Full pipeline: Audio → STT → LLM → TTS → Audio
+    Full pipeline: Audio → STT → SLM → TTS → Audio
     LANGUAGE-AWARE END-TO-END
-    Whisper detects language → LLM responds in that language → TTS speaks that language
+    Whisper detects language → SLM responds in that language → TTS speaks that language
     """
     
     # Detailed error checking
     if whisper_model is None:
         raise HTTPException(status_code=500, detail="❌ Whisper STT not loaded - check server logs")
-    if llm_model is None or llm_tokenizer is None:
-        raise HTTPException(status_code=500, detail="❌ MT5-Base LLM not loaded - check server logs")
+    if slm_model is None or slm_tokenizer is None:
+        raise HTTPException(status_code=500, detail="❌ IndicBART SLM not loaded - check server logs")
     if tts is None:
         raise HTTPException(status_code=500, detail="❌ TTS (XTTS v2/Glow) not loaded - check server logs")
     
@@ -617,14 +617,14 @@ async def process_audio(file: UploadFile = File(...)):
             print(f"❌ Whisper transcription failed: {e}")
             raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
         
-        # Step 3: Generate response with LLM (pass detected language)
+        # Step 3: Generate response with SLM (pass detected language)
         # THIS IS THE SOURCE OF TRUTH - use detected_input_lang for entire pipeline
         try:
             print(f"🧠 Generating response (in {detected_input_lang})...")
             llm_response = generate_with_indicbart(user_text, input_language=detected_input_lang, max_length=400)
             
             if not llm_response or len(llm_response) < 3:
-                print(f"⚠️  LLM returned short response: '{llm_response}', using fallback...")
+                print(f"⚠️  SLM returned short response: '{llm_response}', using fallback...")
                 if detected_input_lang == "hi":
                     llm_response = "आपके प्रश्न के लिए धन्यवाद। यह अच्छा सवाल है।"
                 elif detected_input_lang == "mix":
@@ -634,7 +634,7 @@ async def process_audio(file: UploadFile = File(...)):
             
             print(f"   ✅ Response: {llm_response[:100]}...")
         except Exception as e:
-            print(f"❌ LLM generation failed: {e}")
+            print(f"❌ SLM generation failed: {e}")
             raise HTTPException(status_code=500, detail=f"Generation failed: {str(e)}")
         
         # Step 4: Synthesize speech using detected_input_lang (SOURCE OF TRUTH)
@@ -723,10 +723,10 @@ async def transcribe_only(file: UploadFile = File(...)):
 
 @app.post("/generate")
 async def generate_response(text: str, language: str = "auto"):
-    """Text → LLM → Text (MT5-Base) with language support"""
+    """Text → SLM → Text (IndicBART) with language support"""
     
-    if not llm_model:
-        raise HTTPException(status_code=500, detail="LLM not loaded")
+    if not slm_model:
+        raise HTTPException(status_code=500, detail="SLM not loaded")
     
     try:
         # Auto-detect language if requested
@@ -738,7 +738,7 @@ async def generate_response(text: str, language: str = "auto"):
         return {
             "input": text,
             "output": response,
-            "model": "IndicBART (Multilingual Instruction-Following)",
+            "model": "IndicBART (Multilingual Small Language Model)",
             "detected_language": language
         }
         
@@ -804,7 +804,7 @@ async def docs():
 
 if __name__ == "__main__":
     print("="*70)
-    print("🚀 PREMIUM STT-TTS VOICE AGENT SERVER v2.2 (MT5-BASE OPTIMIZED)")
+    print("🚀 PREMIUM STT-TTS VOICE AGENT SERVER v2.2 (IndicBART SLM OPTIMIZED)")
     print("="*70)
     if torch.cuda.is_available():
         print(f"✅ CUDA Available: {torch.cuda.is_available()}")
@@ -814,13 +814,13 @@ if __name__ == "__main__":
         print(f"💾 VRAM: {vram_gb:.1f} GB")
         print(f"\n📊 Model Stack (RTX 3060 Optimized):")
         print(f"   🎤 Whisper (base) - STT (Auto-detects 99+ languages)")
-        print(f"   🧠 MT5-Base - LLM (🇮🇳 Hindi/English/Hinglish - SUPERIOR!) ✨")
+        print(f"   🧠 IndicBART SLM - Small Language Model (🇮🇳 Hindi/English/Hinglish) ✨")
         print(f"   🔊 XTTS v2 - TTS (🇮🇳 Hindi/English/Hinglish)")
         print(f"\n⚡ Performance Optimizations:")
-        print(f"   Memory: float16 (~900MB for MT5-Base)")
+        print(f"   Memory: float16 (~1.5GB for IndicBART SLM)")
         print(f"   Total VRAM: ~2.5-3GB (leaves 9.5GB for TTS + cache)")
         print(f"\n🔍 Language Detection & Propagation:")
-        print(f"   ✅ Whisper → LLM → TTS single-threaded language flow")
+        print(f"   ✅ Whisper → SLM → TTS single-threaded language flow")
         print(f"   ✅ Proper Hinglish handling (Latin + Devanagari)")
         print(f"   ✅ Semantic language detection with langdetect")
         print(f"   ✅ Language-aware fallback responses")

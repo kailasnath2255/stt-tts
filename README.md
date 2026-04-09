@@ -5,7 +5,7 @@ Premium multilingual speech recognition and text-to-speech pipeline with Hindi/E
 ## 🌟 Features
 
 - **STT (Speech-to-Text)**: Whisper base model - auto-detects 99+ languages
-- **LLM (Language Model)**: IndicBART - specifically designed for Hindi/English generation
+- **SLM (Small Language Model)**: IndicBART - specifically designed for Hindi/English generation
 - **TTS (Text-to-Speech)**: XTTS v2 multilingual - supports Hindi/English/Hinglish
 - **GPU Optimized**: Fine-tuned for RTX 3060 (12.5GB VRAM)
 - **Language-Aware Pipeline**: Detected language flows through entire pipeline
@@ -60,7 +60,7 @@ GET /health
 ```
 Returns model status and capabilities.
 
-### Full Pipeline (Audio → Text → LLM → Speech)
+### Full Pipeline (Audio → Text → SLM → Speech)
 ```
 POST /process_audio
 ```
@@ -76,7 +76,7 @@ Convert audio to text (Whisper STT).
 ```
 POST /generate?text=your question&language=auto
 ```
-Generate response using IndicBART LLM.
+Generate response using IndicBART SLM.
 
 ### Text-to-Speech
 ```
@@ -123,7 +123,7 @@ Audio Input
     ↓
 [Language Propagation]
     ↓
-[IndicBART LLM] → Response in Same Language
+[IndicBART SLM] → Response in Same Language
     ↓
 [XTTS v2 TTS] → Speech Output
 ```
@@ -133,13 +133,13 @@ Audio Input
 | Component | Model | Params | Memory |
 |-----------|-------|--------|--------|
 | STT | Whisper base | 74M | ~300MB |
-| LLM | IndicBART | 140M | ~1.5GB |
+| SLM | IndicBART | 140M | ~1.5GB |
 | TTS | XTTS v2 | 2B | ~3GB |
 | Total | - | - | ~5GB |
 
 **Latency** (RTX 3060):
 - Transcription: 5-15s (depends on audio length)
-- LLM Response: 10-30s
+- SLM Response: 10-30s
 - TTS Synthesis: 5-10s
 - **Total**: 20-55s per request
 
@@ -150,10 +150,11 @@ Audio Input
 - Accepts audio in 99+ languages
 - Optimized decoder for accuracy
 
-### IndicBART (AI4Bharat)
+### IndicBART SLM (AI4Bharat - Small Language Model)
 - Instruction-tuned for Indian languages
 - Language tokens: `<2hi>` (Hindi), `<2en>` (English)
 - Supports code-switching (Hinglish)
+- Lightweight and efficient (140M parameters)
 
 ### XTTS v2 (Coqui)
 - Multilingual: English, Hindi, and 50+ more
