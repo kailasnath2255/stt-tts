@@ -30,11 +30,15 @@ venv\Scripts\activate  # Windows
 
 ### 2. Install Dependencies (One-Time Setup)
 ```bash
+# Install from requirements.txt (recommended)
+pip install -r requirements.txt
+
+# OR manually (if requirements.txt not available):
 pip install --force-reinstall --ignore-installed setuptools==69.5.1
 pip install numpy==1.22.0 --force-reinstall
 pip install TTS==0.22.0 --no-deps
 pip install transformers==4.35.2 --force-reinstall
-pip install openai-whisper langdetect soundfile scipy
+pip install openai-whisper langdetect soundfile scipy librosa
 pip install fastapi uvicorn torch torchvision torchaudio
 ```
 
@@ -64,25 +68,31 @@ Returns model status and capabilities.
 ```
 POST /process_audio
 ```
-Upload audio file, get AI response as audio.
+Upload audio file, get AI response as audio. Whisper detects language → SLM responds → TTS speaks.
+
+### Text Processing Only
+```
+POST /process_text?text=your text
+```
+Process text with IndicBART SLM (Text → SLM → Text).
 
 ### Transcription Only
 ```
 POST /transcribe
 ```
-Convert audio to text (Whisper STT).
+Convert audio to text (Whisper STT only).
 
 ### Text Generation
 ```
 POST /generate?text=your question&language=auto
 ```
-Generate response using IndicBART SLM.
+Generate response using IndicBART SLM with optional language specification.
 
 ### Text-to-Speech
 ```
 POST /synthesize?text=your text&language=auto
 ```
-Convert text to speech (XTTS v2).
+Convert text to speech (XTTS v2). Supports 'en', 'hi', 'mix' (Hinglish), or 'auto' detection.
 
 ## 🌐 Language Support
 
@@ -109,10 +119,10 @@ pip install pkgutil_resolve_name importlib-resources distribute
 ```
 
 ### Models Not Loading
-- Check disk space: `df -h` (need 30GB+)
-- Clear HuggingFace cache: `rm -rf ~/.cache/huggingface`
-- Clear model cache: `rm -rf ./voice-agent/app/model_cache`
+- Check disk space: `df -h` (need 30GB+ for all models)
+- Clear HuggingFace cache: `rm -rf ~/.cache/huggingface` (Linux/macOS) or `rmdir /s %USERPROFILE%\.cache\huggingface` (Windows)
 - Check internet connection: `curl https://huggingface.co`
+- First model download takes 10-15 minutes (download from HuggingFace)
 
 ## 📊 Architecture
 
@@ -130,18 +140,18 @@ Audio Input
 
 ## 🎯 Performance
 
-| Component | Model | Params | Memory |
-|-----------|-------|--------|--------|
+| Component | Model | Params | Memory (float16) |
+|-----------|-------|--------|------------------|
 | STT | Whisper base | 74M | ~300MB |
 | SLM | IndicBART | 140M | ~1.5GB |
 | TTS | XTTS v2 | 2B | ~3GB |
-| Total | - | - | ~5GB |
+| **Total** (simultaneous) | - | - | **~2.5-3GB typical** |
 
-**Latency** (RTX 3060):
+**Latency Breakdown** (RTX 3060):
 - Transcription: 5-15s (depends on audio length)
-- SLM Response: 10-30s
-- TTS Synthesis: 5-10s
-- **Total**: 20-55s per request
+- SLM Response: 10-30s (depends on input complexity)
+- TTS Synthesis: 5-10s (depends on text length)
+- **Total end-to-end**: 20-55s per request
 
 ## 📦 Model Details
 
