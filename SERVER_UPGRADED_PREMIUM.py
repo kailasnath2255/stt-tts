@@ -9,11 +9,9 @@ Premium STT-TTS Voice Agent Server (RTX 3060 Optimized)
 
 ⚠️  SETUP REQUIRED (run once in shell BEFORE starting server):
 
-    pip install --force-reinstall --ignore-installed setuptools==69.5.1
-    pip install numpy==1.22.0 --force-reinstall
-    pip install TTS==0.22.0 --no-deps
-    pip install transformers==4.35.2 --force-reinstall
-    pip install openai-whisper langdetect soundfile scipy
+    pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+    pip install transformers accelerate openai-whisper TTS langdetect soundfile scipy librosa pydub
+    sudo apt install ffmpeg  # Required for pydub audio conversion
 
 ⚠️  If pkg_resources still missing after setuptools install:
     pip install pkgutil_resolve_name importlib-resources
@@ -32,10 +30,9 @@ import sys
 
 # ============================================================================
 # IMPORTANT: All dependencies must be pre-installed in your venv with:
-#   pip install --force-reinstall --ignore-installed setuptools==69.5.1
-#   pip install numpy==1.22.0 --force-reinstall
-#   pip install TTS==0.22.0 --no-deps
-#   pip install transformers==4.35.2 --force-reinstall
+#   pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+#   pip install transformers accelerate openai-whisper TTS langdetect soundfile scipy librosa pydub
+#   sudo apt install ffmpeg  # Required for pydub audio conversion
 # Do NOT install dependencies at runtime - they won't work properly
 # ============================================================================
 
@@ -129,7 +126,7 @@ except ImportError as e:
     sys.exit(1)
 
 try:
-    from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer
     print("✅ Transformers loaded")
 except ImportError as e:
     print(f"❌ Transformers NOT FOUND: {e}")
@@ -150,6 +147,14 @@ try:
 except ImportError as e:
     print(f"❌ Librosa NOT FOUND: {e}")
     print("   🔧 FIX: pip install librosa")
+    sys.exit(1)
+
+try:
+    from pydub import AudioSegment
+    print("✅ Pydub loaded")
+except ImportError as e:
+    print(f"❌ Pydub NOT FOUND: {e}")
+    print("   🔧 FIX: pip install pydub")
     sys.exit(1)
 
 try:
@@ -192,77 +197,24 @@ except Exception as e:
     print(f"  ❌ Whisper failed: {e}")
     whisper_model = None
 
-# IndicBART SLM (Small Language Model) - Optimized for multilingual (Hindi/English/Hinglish)
-# CHANGED: Using IndicBART instead of MT5-base (MT5 is translation model, not conversational)
-# IndicBART is specifically designed for Hindi/English generation and instruction-following
-slm_type = "indicbart"
-print("  Loading IndicBART (Multilingual Hindi/English SLM)...")
-print("    Model: ai4bharat/IndicBART")
-print("    Memory: float16 (~1.5GB VRAM on RTX 3060)")
-print("    Why: Specifically designed for Hindi/English generation, instruction-tunable")
-
 slm_model = None
 slm_tokenizer = None
 
 try:
-    # Use IndicBART for better Hindi/English conversational responses
-    slm_model_name = "ai4bharat/IndicBART"
+    print("  Loading Qwen1.5-1.8B-Chat (Conversational LLM)...")
+    model_name = "Qwen/Qwen1.5-1.8B-Chat"
     cache_dir = "/workspace/voice-agent/app/model_cache"
     
-    # CLEAR MODEL CACHE FIRST - BEFORE loading (fixes corrupted downloads)
-    print(f"    📥 Clearing model cache ({cache_dir})...")
-    import shutil
-    if os.path.exists(cache_dir):
-        try:
-            shutil.rmtree(cache_dir)
-            print(f"    ✅ Cache cleared")
-        except Exception as e:
-            print(f"    ⚠️  Could not clear cache: {e}")
-    
-    print("    📥 Loading tokenizer...")
-    # Load tokenizer WITHOUT timeout, use_fast=False for MT5/IndicBART compatibility
-    slm_tokenizer = AutoTokenizer.from_pretrained(
-        slm_model_name, 
-        trust_remote_code=True,
-        use_fast=False,  # CRITICAL: MT5/IndicBART have issues with fast tokenizer
-        cache_dir=cache_dir
-    )
-    print("    ✅ Tokenizer loaded")
-    
-    print("    📥 Loading model (float16) - this may take 60-120 seconds on first run...")
-    print(f"    ⚠️  GPU: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'}")
-    
-    # Load model WITHOUT timeout parameter
-    slm_model = AutoModelForSeq2SeqLM.from_pretrained(
-        slm_model_name,
+    slm_tokenizer = AutoTokenizer.from_pretrained(model_name, cache_dir=cache_dir)
+    slm_model = AutoModelForCausalLM.from_pretrained(
+        model_name,
         torch_dtype=torch.float16,
-        device_map="auto",
-        trust_remote_code=True,
-        low_cpu_mem_usage=True,
+        device_map="cuda",
         cache_dir=cache_dir
     )
-    
-    print("  ✅ IndicBART SLM loaded successfully (float16, ~1.5GB VRAM)")
-    print("     Superior Hindi/English instruction-following support! 🇮🇳🇺🇸")
-    
+    print("  ✅ Qwen1.5-1.8B-Chat loaded (~3.5GB VRAM)")
 except Exception as e:
-    error_msg = f"\n{'🔴'*20}\n❌ SLM LOADING FAILED!\n{'🔴'*20}\n"
-    error_msg += f"Error Type: {type(e).__name__}\n"
-    error_msg += f"Error Message: {str(e)}\n"
-    
-    tb = traceback.format_exc()
-    error_msg += f"\nFull Traceback:\n{tb}\n"
-    
-    # Store for later display
-    startup_errors.append(error_msg)
-    
-    # Log to file
-    logging.error(f"SLM loading failed: {type(e).__name__}: {str(e)}")
-    logging.error(tb)
-    
-    # Also print immediately
-    print(error_msg)
-    
+    print(f"  ❌ LLM loading failed: {e}")
     slm_model = None
     slm_tokenizer = None
 
@@ -271,7 +223,7 @@ tts_model_type = None  # Track which TTS model loaded
 try:
     print("  Loading XTTS v2 (Multilingual: Hindi/English/Hinglish)...")
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    tts = TTS(model_name="tts_models/multilingual/multi-dataset/xtts_v2", gpu=device=="cuda", progress_bar=False)
+    tts = TTS(model_name="tts_models/multilingual/multi-dataset/xtts_v2").to(device)
     print("  ✅ XTTS v2 loaded (multilingual)")
     tts_model_type = "xtts_v2"
 except Exception as e:
@@ -305,64 +257,46 @@ LANGUAGE_TTS_MAP = {
 # ============================================================================
 
 def generate_with_indicbart(prompt: str, input_language: str = "en", max_length: int = 300) -> str:
-    """Generate text using IndicBART SLM with proper language tokens"""
     try:
         if slm_tokenizer is None or slm_model is None:
             return prompt
         
-        # IndicBART uses language tags: <2hi> for Hindi, <2en> for English
-        # Format: <2lang> prompt
-        lang_token = {
-            "hi": "<2hi>",
-            "en": "<2en>",
-            "mix": "<2en>",  # Hinglish → English token
-        }.get(input_language, "<2en>")
+        system_map = {
+            "hi": "Aap ek helpful assistant hain. Hamesha Hindi mein jawab dijiye.",
+            "mix": "You are a helpful assistant. Reply in Hinglish (mix of Hindi and English).",
+            "en": "You are a helpful assistant. Reply in English."
+        }
         
-        # Proper IndicBART format for instruction-following
-        formatted_prompt = f"{lang_token} {prompt}"
+        messages = [
+            {"role": "system", "content": system_map.get(input_language, system_map["en"])},
+            {"role": "user", "content": prompt}
+        ]
         
-        # Tokenize
-        inputs = slm_tokenizer(formatted_prompt, return_tensors="pt", max_length=512, truncation=True)
-        inputs = {k: v.to("cuda" if torch.cuda.is_available() else "cpu") for k, v in inputs.items()}
+        text = slm_tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = slm_tokenizer([text], return_tensors="pt").to("cuda" if torch.cuda.is_available() else "cpu")
         
-        # Generate with optimized parameters
         with torch.no_grad():
             outputs = slm_model.generate(
                 **inputs,
-                max_length=max_length,
-                min_length=50,
-                temperature=0.8,
-                top_p=0.92,
-                top_k=60,
+                max_new_tokens=256,
+                temperature=0.7,
+                top_p=0.9,
                 do_sample=True,
-                repetition_penalty=1.3,
-                no_repeat_ngram_size=3,
-                num_beams=3
+                repetition_penalty=1.1
             )
         
-        response = slm_tokenizer.decode(outputs[0], skip_special_tokens=True).strip()
+        response = slm_tokenizer.decode(outputs[0][inputs.input_ids.shape[1]:], skip_special_tokens=True).strip()
         
-        # Ensure valid response
-        if not response or len(response) < 10:
-            if input_language == "hi":
-                return "आपके प्रश्न के लिए धन्यवाद। यह एक अच्छा सवाल है।"
-            elif input_language == "mix":
-                return "Shukriya aapke prashna ke liye. Bahut acha sawal hai."
-            else:
-                return "Thank you for your question. That's a great question."
+        if not response or len(response) < 5:
+            if input_language == "hi": return "माफ़ करें, समझ नहीं आया।"
+            elif input_language == "mix": return "Sorry, samajh nahi aaya."
+            else: return "Sorry, I didn't understand that."
         
         return response
     
     except Exception as e:
-        print(f"IndicBART SLM generation error: {e}")
-        import traceback
-        traceback.print_exc()
-        if input_language == "hi":
-            return "माफ़ी चाहता हूँ, कोई त्रुटि हुई।"
-        elif input_language == "mix":
-            return "Mujhe maafi chahiye, koi error hua."
-        else:
-            return "I apologize, an error occurred."
+        print(f"LLM generation error: {e}")
+        return "I apologize, an error occurred."
 
 
 def detect_language(text: str) -> str:
@@ -456,11 +390,25 @@ async def process_audio_file(audio_content: bytes) -> tuple[np.ndarray, int]:
         if len(audio_content) < 1000:  # Less than 1KB is definitely wrong
             raise Exception(f"Audio file too small: {len(audio_content)} bytes (minimum 1KB required)")
         
+        # Convert WebM/OGG (from browsers) to WAV
+        try:
+            audio_segment = AudioSegment.from_file(io.BytesIO(audio_content))
+            wav_buffer = io.BytesIO()
+            audio_segment.export(wav_buffer, format="wav")
+            wav_buffer.seek(0)
+            audio_content = wav_buffer.read()
+        except Exception:
+            pass  # Already WAV, continue normally
+        
         audio_buffer = io.BytesIO(audio_content)
         audio_data, sample_rate = sf.read(audio_buffer)
         
         # Convert to float32
         audio_data = np.asarray(audio_data, dtype=np.float32)
+        
+        # Normalize to [-1, 1] range for Whisper
+        if audio_data.max() > 1.0:
+            audio_data = audio_data / 32768.0
         
         # Check audio length - require at least 0.5 seconds at 16kHz
         if len(audio_data) < 8000:  # 0.5 seconds at 16kHz
@@ -672,8 +620,18 @@ async def process_audio(file: UploadFile = File(...)):
         # Step 5: Return audio with metadata as JSON + base64
         try:
             import base64
+            import atexit
+            import glob
+            
             with open(output_file, "rb") as f:
                 audio_base64 = base64.b64encode(f.read()).decode("utf-8")
+            
+            # Cleanup temp files
+            for f in glob.glob("/tmp/response_audio*.wav"):
+                try: 
+                    os.remove(f)
+                except: 
+                    pass
             
             return {
                 "status": "success",
