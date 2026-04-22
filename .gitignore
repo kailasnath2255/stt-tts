@@ -1,0 +1,79 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.Python
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Virtual environments
+venv/
+ENV/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Audio files (temporary)
+*.wav
+*.mp3
+*.opus
+*.flac
+
+# Session files
+.voice_agent_session
+.session
+*.session
+
+# Temporary files
+*.tmp
+*.temp
+*.log
+METRICS_SUMMARY.txt
+
+# Documentation (keep only README.md)
+ALL_17_FIXES_SUMMARY.md
+API_CONVERSATION_MEMORY.md
+BUG_FIXES_COMPLETE.md
+BUILD_COMPLETE.txt
+BUILD_SUMMARY.md
+CHANGELOG_MEMORY.md
+COMPREHENSIVE_ANALYSIS_v32.md
+COMPREHENSIVE_FIX_REPORT.md
+DEPLOYMENT_GUIDE.md
+FINAL_FIX_STATUS.md
+FINAL_OPTIMIZATION_PLAN.md
+FIXES_APPLIED.md
+FIX_VOXCPM2_ERROR.md
+FULL_AUDIT_CRITICAL_ISSUES.md
+HOTFIX_500_ERRORS_RESOLVED.md
+IMPLEMENTATION_REPORT_v32.md
+LATENCY_OPTIMIZATION_v32.md
+OMNIVOICE_MIGRATION_COMPLETE.md
+OMNIVOICE_QUICK_START.md
+OPTIMIZATION_GUIDE.md
+OPTIMIZATION_RESULTS.md
+PHASE_5_IMPLEMENTATION_COMPLETE.md
+QUICK_START_REMAINING_WORK.md
+SUMMARY.md
+
+# Scripts (temporary/legacy)
+apply_fixes.py
+setup_voxcpm2.sh
+test_voxcpm2.py
+VAST_AI_DIAGNOSTIC.sh
+VAST_AI_QUICK_FIX.sh
+CLIENT_MEMORY_DEMO.py
+
+# OS
+.DS_Store
+Thumbs.db
