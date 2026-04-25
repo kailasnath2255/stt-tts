@@ -110,8 +110,8 @@ except ImportError:
         print("   Install: pip install silero-vad  OR  pip install torch")
 
 # Configuration
-# Vast.ai Instance: Public IP 116.127.115.43 | Port 10018 (maps to 8080/tcp)
-SERVER_URL = "http://116.127.115.43:10018"
+# Vast.ai Instance: Public IP 220.82.52.202 | Port 34055 (maps to 8080/tcp)
+SERVER_URL = "http://220.82.52.202:33744"
 # Timeout for the full pipeline: Whisper(~3s) + Gemma LLM(~5s) + Kokoro TTS(~5-30s)
 # Set high enough to survive first-call cold-start (model warm-up, cuDNN init, etc.)
 TIMEOUT = 120  # seconds — was 30, raised to 120 to survive cold-start
@@ -205,60 +205,66 @@ def _display_comprehensive_latency(t_upload: float, t_first_chunk: float, chunk_
     print()
 
 
-def _flush_audio_buffer(final=False):
-    """
-    Buffer audio chunks for playback. 
+_playback_thread = None  # Track background playback thread
+_audio_play_queue = None   # queue.Queue for continuous playback
+_audio_player_thread = None
+_audio_player_stop = threading.Event()
+
+def _start_continuous_player():
+    """Start a single long-running audio player thread for the whole turn."""
+    global _audio_play_queue, _audio_player_thread, _audio_player_stop, _audio_playback_rate
+    import queue as _q
+    _audio_play_queue = _q.Queue()
+    _audio_player_stop.clear()
     
-    SIMPLIFIED (v3.3 Fix #6): Only play when final=True. 
-    Accumulate all chunks, then play once in a single blocking call.
-    This eliminates choppy double-play audio from threading collisions.
-    
-    TTS latency is already fast enough (0.8-1.3s) that waiting for all audio is fine.
-    """
-    global _audio_chunk_buffer, _audio_playback_rate, _audio_is_playing
-    try:
-        if not final:
-            # Just buffer, don't play yet — wait for final=True
-            return
-        
-        # FINAL FLUSH: Play all accumulated audio
-        with _audio_buffer_lock:
-            if len(_audio_chunk_buffer) == 0:
+    def _player_loop():
+        stream = None
+        try:
+            if not HAS_SOUNDDEVICE:
                 return
-            
-            full_audio = np.concatenate(_audio_chunk_buffer)
-            _audio_chunk_buffer.clear()
-        
-        if not HAS_SOUNDDEVICE or len(full_audio) == 0:
-            return
-        
-        # Trim trailing silence to clean up audio
-        silence_threshold = 0.001
-        last_nonsilent = len(full_audio) - 1
-        for i in range(len(full_audio) - 1, max(0, len(full_audio) - _audio_playback_rate), -1):
-            if abs(full_audio[i]) > silence_threshold:
-                last_nonsilent = i
-                break
-        margin = int(_audio_playback_rate * 0.05)  # 50ms margin after last detected sound
-        full_audio = full_audio[:min(len(full_audio), last_nonsilent + margin)]
-        
-        # Fade in/out to prevent clicks at boundaries
-        fade_samples = min(int(_audio_playback_rate * 0.01), len(full_audio) // 4)  # 10ms fade
-        if fade_samples > 4 and len(full_audio) > fade_samples * 2:
-            full_audio = full_audio.copy()
-            full_audio[:fade_samples] *= np.linspace(0, 1, fade_samples, dtype=np.float32)
-            full_audio[-fade_samples:] *= np.linspace(1, 0, fade_samples, dtype=np.float32)
-        
-        duration = len(full_audio) / _audio_playback_rate
-        print(f"   🔊 Playing audio ({duration:.2f}s)...", flush=True)
-        _audio_is_playing = True
-        sd.play(full_audio, samplerate=_audio_playback_rate, blocking=True)  # BLOCKING
-        _audio_is_playing = False
-        print(f"   ✅ Playback complete", flush=True)
+            import sounddevice as _sd
+            stream = _sd.OutputStream(
+                samplerate=_audio_playback_rate,
+                channels=1,
+                dtype='float32',
+                blocksize=2048,        # 85ms blocks — smooth playback
+                latency='low',
+            )
+            stream.start()
+            while not _audio_player_stop.is_set():
+                try:
+                    chunk = _audio_play_queue.get(timeout=0.05)
+                    if chunk is None:   # sentinel — done
+                        break
+                    stream.write(chunk.reshape(-1, 1))
+                except Exception:
+                    continue
+        except Exception as e:
+            print(f"   ⚠️  Player thread error: {e}", flush=True)
+        finally:
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
     
-    except Exception as e:
-        print(f"   ⚠️  Buffer flush error: {e}", flush=True)
-        _audio_is_playing = False
+    _audio_player_thread = threading.Thread(target=_player_loop, daemon=True, name="audio-player")
+    _audio_player_thread.start()
+
+def _stop_continuous_player(wait=True):
+    """Stop the continuous player and wait for it to finish."""
+    global _audio_play_queue, _audio_player_thread
+    if _audio_play_queue is not None:
+        _audio_play_queue.put(None)   # sentinel
+    if wait and _audio_player_thread is not None and _audio_player_thread.is_alive():
+        _audio_player_thread.join(timeout=15)
+        print(f"   ✅ Playback complete", flush=True)
+
+def _flush_audio_buffer(final=False):
+    """Legacy compat — continuous player handles everything."""
+    if final:
+        _stop_continuous_player(wait=True)
 
 # Optimization #4: Global HTTP session for connection pooling across all endpoints
 # Add connection pooling + keep-alive for better performance
@@ -348,39 +354,35 @@ def play_audio(filepath):
 
 
 def _play_raw_audio(compressed_bytes: bytes, compression_method: str, p, audio_stream, sample_rate: int):
-    """Decompress audio chunk and buffer for continuous playback."""
-    global _audio_chunk_buffer, _audio_playback_rate
+    """Decompress audio chunk and feed directly into the continuous player queue."""
+    global _audio_play_queue, _audio_playback_rate
     try:
-        # Decompress using specified method from server
         try:
             if ("brotli" in compression_method) and HAS_BROTLI:
                 audio_bytes = brotli.decompress(compressed_bytes)
             elif "zlib" in compression_method:
                 audio_bytes = zlib.decompress(compressed_bytes)
             else:
-                audio_bytes = compressed_bytes  # "none" or unknown
+                audio_bytes = compressed_bytes
         except Exception as decomp_err:
-            print(f"   ⚠️  Decompression failed ({len(compressed_bytes)}B): {decomp_err}", flush=True)
+            print(f"   ⚠️  Decompression failed: {decomp_err}", flush=True)
             return
         
-        if len(audio_bytes) == 0:
-            return  # Skip truly empty chunks
-        
-        # Convert int16 bytes → float32 numpy
-        try:
-            audio_int16 = np.frombuffer(audio_bytes, dtype=np.int16)
-            audio_float32 = audio_int16.astype(np.float32) / 32768.0
-        except Exception as conv_err:
-            print(f"   ⚠️  Audio conversion failed ({len(audio_bytes)}B): {conv_err}", flush=True)
+        if not audio_bytes:
             return
         
-        # Buffer all valid chunks (NO per-chunk trimming — only trim full assembled audio)
-        with _audio_buffer_lock:
-            _audio_chunk_buffer.append(audio_float32)
-            _audio_playback_rate = sample_rate
+        audio_int16 = np.frombuffer(audio_bytes, dtype=np.int16)
+        audio_float32 = audio_int16.astype(np.float32) / 32768.0
         
-        # Try incremental playback — plays as soon as 0.3s is ready
-        _flush_audio_buffer(final=False)
+        # 4ms fade-in to prevent click at chunk boundary
+        fade = min(int(sample_rate * 0.004), len(audio_float32) // 8)
+        if fade > 1:
+            audio_float32 = audio_float32.copy()
+            audio_float32[:fade] *= np.linspace(0, 1, fade, dtype=np.float32)
+        
+        _audio_playback_rate = sample_rate
+        if _audio_play_queue is not None:
+            _audio_play_queue.put(audio_float32)
     
     except Exception as e:
         print(f"   ⚠️  Error processing audio chunk: {e}", flush=True)
@@ -389,6 +391,7 @@ def _play_raw_audio(compressed_bytes: bytes, compression_method: str, p, audio_s
 def _send_and_play_stream(audio_filepath: str, session_id: str, session_http) -> str:
     """Send audio file to /stream_audio, receive streaming response, play as it arrives."""
     global _current_stream_latency
+    global _playback_thread  # ADD THIS LINE
     
     try:
         # TIMING: Measure file read + upload time (up to response headers)
@@ -397,7 +400,7 @@ def _send_and_play_stream(audio_filepath: str, session_id: str, session_http) ->
         
         with open(audio_filepath, "rb") as f:
             file_size = os.path.getsize(audio_filepath)
-            files = {"file": ("audio.opus", f, "audio/ogg")}
+            files = {"file": ("audio.opus", f, "audio/ogg; codecs=opus")}
             params = {"session_id": session_id} if session_id else {}
             
             # CRITICAL FIX: Use 'with' to guarantee response.close() — prevents connection pool corruption
@@ -426,6 +429,7 @@ def _send_and_play_stream(audio_filepath: str, session_id: str, session_http) ->
                 audio_stream = None
                 SAMPLE_RATE = 24000
                 audio_payload_count = 0
+                _start_continuous_player()  # start player before first audio arrives
                 
                 line_buffer = b""
                 expecting_audio_bytes = 0
@@ -519,13 +523,10 @@ def _send_and_play_stream(audio_filepath: str, session_id: str, session_http) ->
                             return_sid = payload.get("session_id", session_id)
                             _t_stream_total = time.time() - _t_stream_start
                             print()  # newline after bot response
-                            if HAS_SOUNDDEVICE:
-                                sd.wait()  # CHANGED: ensure previous chunk done before final flush
                             if audio_payload_count == 0:
                                 print(f"   ⚠️  No audio generated")
                             else:
-                                # Flush all buffered audio as one continuous stream
-                                _flush_audio_buffer(final=True)
+                                _flush_audio_buffer(final=True)   # signals player to drain and stop
                             
                             # TIMING: Display complete latency breakdown
                             if _t_first_payload is None:
@@ -1222,6 +1223,35 @@ def continuous_conversation(session_id: str = None) -> str:
     # FIX #6: Connection pooling — reuse TCP connections instead of creating new ones
     # Use pooled session factory (same configuration as _global_session)
     session_http = _create_session_with_retries()
+    global _playback_thread
+
+    # BOT-INITIATED GREETING
+    print("\n🤖 Starting conversation with bot greeting...")
+    try:
+        greet_resp = session_http.post(
+            f"{SERVER_URL}/start_session",
+            params={"session_id": current_session} if current_session else {},
+            timeout=30
+        )
+        if greet_resp.status_code == 200:
+            greet_data = greet_resp.json()
+            current_session = greet_data.get("session_id", current_session)
+            print(f"🤖 Bot: {greet_data.get('greeting_text', '')}")
+            # Play greeting audio if available
+            audio_b64 = greet_data.get("audio_base64")
+            if audio_b64 and HAS_SOUNDDEVICE:
+                import base64, zlib
+                audio_compressed = base64.b64decode(audio_b64)
+                compression = greet_data.get("compression", "zlib")
+                audio_bytes = zlib.decompress(audio_compressed) if "zlib" in compression else audio_compressed
+                audio_int16 = np.frombuffer(audio_bytes, dtype=np.int16)
+                audio_float = audio_int16.astype(np.float32) / 32768.0
+                sr = greet_data.get("sample_rate", 24000)
+                print(f"   🔊 Playing greeting ({len(audio_float)/sr:.1f}s)...")
+                sd.play(audio_float, samplerate=sr, blocking=True)
+                print(f"   ✅ Greeting complete")
+    except Exception as e_greet:
+        print(f"   ⚠️  Greeting failed (continuing): {e_greet}")
     
     # Wait for all models to be loaded before entering the call loop
     print("\n⏳ Checking server model readiness...")
@@ -1298,10 +1328,10 @@ def continuous_conversation(session_id: str = None) -> str:
             
             save_session(current_session)
             
-            # Wait for any still-playing audio to finish before opening mic
-            if HAS_SOUNDDEVICE:
-                sd.wait()  # blocks until sd.play() completes
-            time.sleep(0.15)  # 150ms gap to prevent feedback/echo
+            # Wait for continuous player to finish before opening mic
+            if _audio_player_thread is not None and _audio_player_thread.is_alive():
+                _audio_player_thread.join(timeout=15)
+            time.sleep(0.08)  # small gap to prevent feedback/echo
         
         except KeyboardInterrupt:
             print(f"\n\n👋 Call ended (Ctrl+C at turn #{turn_count})")

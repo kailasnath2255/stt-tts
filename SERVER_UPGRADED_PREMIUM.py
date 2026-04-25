@@ -384,7 +384,7 @@ if SERVICE_MODE in ("llm", "all"):
         slm_model = Llama(
             model_path=gguf_path,
             n_gpu_layers=-1,        # all layers on GPU (CUDA)
-            n_ctx=512,              # short context = faster KV cache alloc
+            n_ctx=1024,             # INCREASED 512→1024: 512 overflowed with system prompt + history
             n_threads=4,
             use_mmap=True,
             verbose=False,
@@ -421,55 +421,47 @@ if torch.cuda.is_available() and SERVICE_MODE == "all":
     free = torch.cuda.mem_get_info()[0] / 1e9
     print(f"  💾 VRAM available before TTS load: {free:.1f}GB")
 
-# ============================================================================
-# HINGLISH: Load Transformers Gemma 3 + LoRA adapter (for "mix" mode ONLY)
-# ============================================================================
-hinglish_model = None
-hinglish_tokenizer = None
-
+# ─── STEP 2B: Qwen2.5-3B-Instruct for Hinglish "mix" mode ──────────────────
+mix_model = None
 if SERVICE_MODE in ("llm", "all") and slm_model is not None:
     try:
-        print(f"\n  Loading Hinglish model (Gemma-3-1B + LoRA adapter)...")
-        from transformers import AutoTokenizer, AutoModelForCausalLM
-        from peft import PeftModel
-        
-        base_model_id = "google/gemma-3-1b-it"
-        lora_adapter_path = "/workspace/voice-agent/models/"
-        
-        # Load base Gemma 3-1B in bfloat16 (lightweight, ~2-3GB)
-        print(f"    Loading base model: {base_model_id}")
-        hinglish_model = AutoModelForCausalLM.from_pretrained(
-            base_model_id,
-            device_map="auto",
-            torch_dtype=torch.bfloat16,
-            cache_dir="/workspace/huggingface_cache"
+        print("\n  Loading Qwen2.5-3B-Instruct via llama.cpp (Q4_K_M) for Hinglish...")
+        mix_gguf_path = "/workspace/huggingface_cache/gguf/qwen2.5-3b-instruct-Q4_K_M.gguf"
+        mix_gguf_fallback = "/workspace/huggingface_cache/gguf/Qwen2.5-3B-Instruct-Q4_K_M.gguf"
+
+        if not os.path.exists(mix_gguf_path) and os.path.exists(mix_gguf_fallback):
+            mix_gguf_path = mix_gguf_fallback
+
+        if not os.path.exists(mix_gguf_path):
+            print(f"  📥 Qwen2.5-3B GGUF not found. Downloading automatically...")
+            try:
+                from huggingface_hub import hf_hub_download
+                mix_gguf_path = hf_hub_download(
+                    repo_id="Qwen/Qwen2.5-3B-Instruct-GGUF",
+                    filename="qwen2.5-3b-instruct-q4_k_m.gguf",
+                    local_dir="/workspace/huggingface_cache/gguf"
+                )
+                print("  ✅ Qwen2.5-3B download complete!")
+            except Exception as dl_err:
+                print(f"  ❌ Download failed: {dl_err}")
+                print("  Manual: hf download Qwen/Qwen2.5-3B-Instruct-GGUF qwen2.5-3b-instruct-q4_k_m.gguf --local-dir /workspace/huggingface_cache/gguf")
+                raise FileNotFoundError(f"Qwen2.5-3B GGUF not found: {dl_err}")
+
+        mix_model = Llama(
+            model_path=mix_gguf_path,
+            n_gpu_layers=-1,        # all layers on GPU
+            n_ctx=2048,             # 2048 to handle larger system prompt + history without overflow
+            n_threads=4,
+            use_mmap=True,
+            verbose=False,
         )
-        
-        # Apply LoRA adapter for Hinglish fine-tuning
-        print(f"    Applying LoRA adapter from {lora_adapter_path}")
-        hinglish_model = PeftModel.from_pretrained(
-            hinglish_model,
-            lora_adapter_path
-        )
-        
-        # Load tokenizer (same as base Gemma)
-        hinglish_tokenizer = AutoTokenizer.from_pretrained(
-            base_model_id,
-            cache_dir="/workspace/huggingface_cache"
-        )
-        if hinglish_tokenizer.pad_token is None:
-            hinglish_tokenizer.pad_token = hinglish_tokenizer.eos_token
-        
-        print(f"  ✅ Hinglish model ready (Gemma 3 + LoRA, bfloat16)")
-        print(f"     VRAM: ~2-3GB (additional, 'mix' mode only)")
-        
+        print("  ✅ Qwen2.5-3B-Instruct loaded for Hinglish mode (~2GB VRAM)")
     except Exception as e:
-        import traceback
-        print(f"  ⚠️  Hinglish model load failed: {e}")
-        print(f"     Will use base Gemma (llama_cpp) for 'mix' mode")
-        hinglish_model = None
-        hinglish_tokenizer = None
+        print(f"  ⚠️  Qwen2.5-3B failed to load: {e}")
+        print("  Falling back to Gemma-3-1B for mix mode (lower quality Hinglish)")
+        mix_model = None
 else:
+    mix_model = None
     print(f"  ⏭️  Skipping Hinglish model (LLM not loaded or not needed)")
 
 # --- TTS Model (VoxCPM2 or Kokoro) ---
@@ -483,6 +475,14 @@ TTS_ERROR = None
 # ============================================================================
 _omnivoice_rng_state = None
 
+# ── OMNIVOICE GENERATION CONSTANTS ─────────────────────────────────────────
+# These MUST be identical in warmup, startup_vram_warming, and _tts_generate_sync.
+# Any difference causes the diffusion model to explore a different manifold → voice drift.
+OMNIVOICE_NUM_STEPS = 8       # Diffusion steps — 8 is the quality/speed sweet spot
+OMNIVOICE_SPEED = 0.82        # Slower, more natural speech pace
+OMNIVOICE_INSTRUCT_FINAL = "female, young adult, indian accent"  # Natural, warm voice (no 'high pitch' — it causes squeaky distortion)
+OMNIVOICE_INSTRUCT = OMNIVOICE_INSTRUCT_FINAL  # alias
+
 def _restore_omnivoice_rng():
     """Lock RNG to fixed seed for 100% consistent voice across all turns."""
     import random
@@ -495,7 +495,7 @@ def _restore_omnivoice_rng():
 
 # OmniVoice voice design prompt — single consistent Indian male voice
 # VALID ITEMS ONLY: male, middle-aged, indian accent (others available: american accent, british accent, etc.)
-OMNIVOICE_INSTRUCT = "female, middle-aged, indian accent"  # Warm, natural voice (removed conflicting high pitch)
+
 # Optional: path to 3-10s Hindi reference WAV for voice cloning mode (better consistency)
 HINDI_REF_WAV = "/workspace/voice-agent/app/hindi_voice_ref.wav"
 HINDI_REF_TEXT = None  # Pre-computed reference transcript (if available)
@@ -559,9 +559,9 @@ if SERVICE_MODE in ("tts", "all"):
                     _ = tts_model.generate(
                         text="नमस्ते, मैं एक voice assistant हूँ।",
                         language_id="en",   # OmniVoice only supports "en" and "zh"
-                        num_step=10,
-                        speed=0.70,  # Match inference speed for accurate VRAM warmup
-                        instruct="female, middle-aged, indian accent" if _warmup_ref is None else None,
+                        num_step=OMNIVOICE_NUM_STEPS,
+                        speed=OMNIVOICE_SPEED,
+                        instruct=OMNIVOICE_INSTRUCT_FINAL if _warmup_ref is None else None,
                         ref_audio=_warmup_ref,
                     )
                 # Capture RNG state post-warmup for consistent voice
@@ -684,9 +684,8 @@ log_to_both(f"   (Review this file to see all loading details)\n", "INFO")
 # ============================================================================
 _session_lock = threading.Lock()
 _sessions: dict = {}
-MAX_TURNS = 4  # OPTIMIZATION: Reduced from 8 to 4 to prevent LLM context bloat
-              # Turn 1→8 latency was scaling 3.4x due to accumulated context
-              # MAX_TURNS=4 keeps LLM fast, conversation still visible on client
+_session_meta: dict = {}   # session_id → {"name": str|None, "lang_override": str|None}
+MAX_TURNS = 6              # Increased — name is now pinned separately, not in rolling history
 SESSION_TIMEOUT = 1800
 _session_timestamps: dict = {}
 _session_chunks: dict = {}
@@ -694,8 +693,7 @@ _chunks_lock = threading.Lock()
 _inference_lock = None  # asyncio.Lock for LLM + session state (initialized on startup)
 _tts_semaphore = None   # asyncio.Semaphore(1) for GPU TTS serialization (initialized on startup)
 _session_lang_override: dict = {}  # session_id → forced language mode ("mix", "hi", "en", None)
-_session_hinglish_active: dict = {}  # session_id → True/False (whether to use LoRA model for this session)
-_session_model_used: dict = {}  # session_id → "Gemma-3 (llama.cpp)" or "Gemma-3 + LoRA (bfloat16)" — tracks which model generated last response
+_session_model_used: dict = {}  # session_id → Tracks which model generated last response
 
 def get_session(session_id: str) -> deque:
     """Get or create a conversation history deque for this session."""
@@ -711,10 +709,68 @@ def add_to_session(session_id: str, role: str, content: str):
     history.append({"role": role, "content": content})
 
 def clear_session(session_id: str):
-    """Clear conversation history for a session."""
+    """Clear conversation history for a session (keeps metadata like name)."""
     with _session_lock:
         _sessions.pop(session_id, None)
         _session_timestamps.pop(session_id, None)
+        # NOTE: We do NOT clear _session_meta here — name persists across history resets
+        # To fully wipe including name, use clear_session_full()
+
+def clear_session_full(session_id: str):
+    """Fully wipe session including user name."""
+    with _session_lock:
+        _sessions.pop(session_id, None)
+        _session_timestamps.pop(session_id, None)
+        _session_meta.pop(session_id, None)
+
+def get_session_name(session_id: str) -> str | None:
+    """Return user's name if they have shared it, else None."""
+    with _session_lock:
+        return _session_meta.get(session_id, {}).get("name")
+
+def set_session_name(session_id: str, name: str):
+    """Store user's name in session metadata (survives history rotation)."""
+    with _session_lock:
+        if session_id not in _session_meta:
+            _session_meta[session_id] = {}
+        _session_meta[session_id]["name"] = name.strip()
+
+def _extract_name_from_text(text: str) -> str | None:
+    """
+    Best-effort name extraction from intro phrases.
+    Handles: "my name is X", "I am X", "main X hoon", "mujhe X kehte hain"
+    Returns the extracted name or None.
+    """
+    import re
+    patterns = [
+        r"(?:my name is|i am|i'm|call me)\s+([A-Z][a-z]+)",
+        r"(?:mera naam|main|mujhe)\s+([A-Z][a-z]+)",
+        r"(?:naam hai|kehte hain|bolte hain)\s+([A-Z][a-z]+)",
+    ]
+    for p in patterns:
+        m = re.search(p, text, re.IGNORECASE)
+        if m:
+            candidate = m.group(1).strip()
+            if len(candidate) >= 2 and candidate.lower() not in {
+                "okay","yes","no","fine","good","well","also","just","here","there"
+            }:
+                return candidate
+    return None
+
+def _build_pinned_context(session_id: str, language: str) -> str:
+    """
+    Build the pinned prefix that goes BEFORE conversation history in every prompt.
+    Includes user name if known. This survives MAX_TURNS rotation.
+    """
+    name = get_session_name(session_id)
+    if not name:
+        return ""
+    if language == "hi":
+        return f"उपयोगकर्ता का नाम {name} है। उन्हें {name} जी कहकर बुलाएं।\n"
+    elif language == "mix":
+        return f"User ka naam {name} hai. Unhe '{name} bhai' ya sirf '{name}' bolke address karo.\n"
+    else:
+        return f"The user's name is {name}. Address them as {name} naturally in conversation.\n"
 
 async def _session_cleanup_loop():
     """Background task: clean expired sessions every 5 minutes."""
@@ -730,6 +786,7 @@ async def _session_cleanup_loop():
                 for sid in expired:
                     _sessions.pop(sid, None)
                     _session_timestamps.pop(sid, None)
+                    _session_meta.pop(sid, None)
                 if expired:
                     log_to_both(f"🧹 Cleaned {len(expired)} expired sessions", "DEBUG")
         except Exception as e:
@@ -804,139 +861,28 @@ def detect_language(text: str) -> str:
 
 # Hinglish keywords for language detection
 HINGLISH_KEYWORDS = {
+    # Existing core words
     "kya", "aur", "hai", "hain", "mere", "mera", "tera", "tumhara",
     "yeh", "woh", "keh", "bol", "suno", "dekho", "jaao", "aao",
     "haan", "nahi", "bilkul", "bhai", "yaar", "dost", "sir", "madam",
     "samajh", "pata", "pakka", "theek", "shayad", "zaroor", "kabhi",
     "aaj", "kal", "ek", "do", "teen", "char", "paanch", "das",
+    
+    # BUG #4 FIX: High-frequency words from training dataset
+    "tu", "tere", "tera", "tuu", "itna", "itni", "itne",
+    "kyun", "kyunki", "kaise", "kaisa", "kaisi",
+    "bro", "boss",
+    "hoon", "hua", "hoti", "hota", "hote", "kar", "karta", "karti",
+    "toh", "pe", "bhi", "bata", "log", "logon",
+    "raha", "rahi", "rahe", "feel", "lagta", "lagti",
+    "nahin", "mat", "bas", "sirf",
+    "chhod", "chhodta", "mann", "dil", "zindagi", "life",
+    "sab", "kuch", "apna", "apni", "khud",
+    "phir", "fir", "warna", "lekin", "magar",
 }
 
 # ============================================================================
-# HINGLISH TRANSFORMER — Converts English responses to Hinglish
-# ============================================================================
-# Maps common English words/phrases → Hindi equivalents for Hinglish mixing
-_HINGLISH_WORD_MAP = {
-    # Greetings and openers
-    "hello": "hello yaar", "hi": "hi bhai", "hey": "hey yaar",
-    # Common verbs and responses
-    "okay": "theek hai", "ok": "theek hai", "yes": "haan", "no": "nahi",
-    "sure": "bilkul", "right": "sahi hai", "correct": "bilkul sahi",
-    "good": "achha", "great": "bahut achha", "nice": "achha",
-    "wonderful": "bahut achha", "amazing": "kamaal", "fantastic": "zabardast",
-    "excellent": "shaandaar", "perfect": "ekdum sahi",
-    "definitely": "zaroor", "absolutely": "bilkul", "of course": "bilkul",
-    "certainly": "zaroor", "understand": "samjha", "understood": "samajh gaya",
-    "know": "pata hai", "think": "lagta hai", "want": "chahiye", "need": "chahiye",
-    "come": "aao", "go": "jao", "see": "dekho", "look": "dekho",
-    "listen": "suno", "talk": "baat karo", "tell": "batao", "say": "bolo",
-    "let me": "main", "let's": "chalo", "we": "hum", "you": "tum",
-    "i am": "main hoon", "i'm": "main hoon", "it is": "yeh hai",
-    "it's": "yeh hai", "this is": "yeh hai", "that is": "woh hai",
-    "there is": "wahan hai", "here": "yahan", "there": "wahan",
-    "today": "aaj", "tomorrow": "kal", "now": "abhi", "later": "baad mein",
-    "always": "hamesha", "never": "kabhi nahi", "very": "bahut",
-    "really": "sachchi", "just": "bas", "also": "bhi", "but": "lekin",
-    "and": "aur", "or": "ya", "so": "toh", "because": "kyunki",
-    "if": "agar", "when": "jab", "what": "kya", "how": "kaise",
-    "why": "kyun", "where": "kahan", "who": "kaun",
-    "friend": "yaar", "brother": "bhai", "work": "kaam",
-    "do it": "karo", "try": "koshish karo", "help": "madad",
-}
-
-# Hinglish sentence starters — always begin with Hindi
-_HINGLISH_STARTERS = [
-    "Haan yaar, ", "Dekho bhai, ", "Achha suno, ", "Bilkul, ",
-    "Aur kya, ", "Theek hai, ", "Main bolunga, ", "Samjho, ",
-    "Suno yaar, ", "Arey bhai, ",
-]
-
-# Hinglish suffixes to add when not enough Hindi present
-_HINGLISH_SUFFIXES = [
-    " — bahut achha lagega!", " — theek hai na yaar?", " — samajh gaye?",
-    " — kya lagta hai?", ", yaar!", " bhai!",
-]
-
-def _transform_to_hinglish(english_text: str) -> str:
-    """
-    Transform an English response into Hinglish by:
-    1. Replacing opener with a Hindi starter
-    2. Injecting Hindi words using word map
-    3. Adding Hindi suffix if needed
-    
-    SAFETY: If input already has Devanagari, don't touch it.
-    """
-    if not english_text or not english_text.strip():
-        return english_text
-    
-    # SAFETY: If input already has significant Devanagari, return as-is
-    deva_count = sum(1 for c in english_text if '\u0900' <= c <= '\u097F')
-    if deva_count >= 3:
-        return english_text
-    
-    text = english_text.strip()
-    
-    # Step 1: Replace opener phrases that Gemma always generates
-    opener_replacements = [
-        ("okay, let's try this!", "Chalo try karte hain!"),
-        ("okay, let's do this!", "Chalo karte hain yaar!"),
-        ("okay, let's try!", "Theek hai, try karte hain!"),
-        ("let's try this:", "Chalo yeh try karte hain:"),
-        ("let's have a bit of fun", "Chalo thoda maza karte hain yaar"),
-        ("okay, let me try!", "Theek hai, main try karta hoon!"),
-        ("sure, let's", "Bilkul, chalo"),
-        ("of course!", "Bilkul!"),
-        ("certainly!", "Zaroor!"),
-        ("absolutely!", "Bilkul!"),
-        ("great question!", "Achha sawaal hai!"),
-        ("good question!", "Bahut achha sawaal!"),
-        ("okay,", "Theek hai,"),
-        ("sure,", "Bilkul,"),
-    ]
-    
-    text_lower = text.lower()
-    matched_opener = False
-    for eng_opener, hindi_opener in opener_replacements:
-        if text_lower.startswith(eng_opener):
-            text = hindi_opener + text[len(eng_opener):]
-            matched_opener = True
-            break
-    
-    if not matched_opener:
-        import random
-        starter = random.choice(_HINGLISH_STARTERS)
-        if text and text[0].isupper():
-            text = starter + text[0].lower() + text[1:]
-        else:
-            text = starter + text
-    
-    # Step 2: Replace key English words with Hindi equivalents (whole-word, careful)
-    # Only replace if the word appears as a standalone word (not inside another word)
-    import re
-    for eng, hin in sorted(_HINGLISH_WORD_MAP.items(), key=lambda x: -len(x[0])):
-        # Skip very short words that cause false replacements ("or", "so", "and")
-        if len(eng) <= 2:
-            continue
-        pattern = r'(?<![a-zA-Z])' + re.escape(eng) + r'(?![a-zA-Z])'
-        text = re.sub(pattern, hin, text, count=1, flags=re.IGNORECASE)
-    
-    # Step 3: Add Hindi suffix if response doesn't already end with Hindi flavor
-    words_lower = [w.strip('?!.,') for w in text.lower().split()]
-    hinglish_word_count = sum(1 for w in words_lower if w in HINGLISH_KEYWORDS)
-    deva_count_final = sum(1 for c in text if '\u0900' <= c <= '\u097F')
-    
-    if deva_count_final == 0 and hinglish_word_count < 2:
-        import random
-        _HINGLISH_SUFFIXES_LOCAL = [
-            " — theek hai na yaar?",
-            " — samajh gaye?",
-            " — kya lagta hai?",
-            ", yaar!",
-            " bhai!",
-        ]
-        text = text.rstrip('!.?') + random.choice(_HINGLISH_SUFFIXES_LOCAL)
-    
-    return text
-
+# Language override helpers
 # Language override helpers
 def set_session_lang_override(session_id: str, lang: str):
     """Force a specific response language for this session."""
@@ -949,19 +895,10 @@ def get_session_lang_override(session_id: str) -> str:
     with _session_lock:
         return _session_lang_override.get(session_id, None)
 
-def set_session_hinglish_active(session_id: str, active: bool):
-    """Activate LoRA Hinglish model for this session."""
+def get_session_lang_override(session_id: str) -> str:
+    """Get forced language for session, or None if auto-detect."""
     with _session_lock:
-        _session_hinglish_active[session_id] = active
-        if active:
-            print(f"   🎯 LoRA Hinglish model ACTIVATED for session {session_id[:8]}")
-        else:
-            print(f"   ⏸️  LoRA Hinglish model DEACTIVATED for session {session_id[:8]}")
-
-def is_session_hinglish_active(session_id: str) -> bool:
-    """Check if LoRA Hinglish model is active for this session."""
-    with _session_lock:
-        return _session_hinglish_active.get(session_id, False)
+        return _session_lang_override.get(session_id, None)
 
 def set_session_model_used(session_id: str, model_name: str):
     """Record which model was used to generate the last response."""
@@ -975,60 +912,140 @@ def get_session_model_used(session_id: str) -> str:
 
 
 def _detect_lang_from_text_and_whisper(user_text: str, whisper_lang: str) -> str:
-    """
-    3-rule language detection:
-    Rule 1: Devanagari chars >= 1 AND meaningful English words >= 1 → 'mix'
-    Rule 2: Devanagari chars >= 1 AND no English words → 'hi'  
-    Rule 3: No Devanagari → check Whisper + Hinglish keywords → 'en' or 'mix'
-    """
-    deva_chars = sum(1 for c in user_text if '\u0900' <= c <= '\u097F')
-    
-    # Count meaningful English words (skip trivial stop words)
-    STOP_WORDS = {'a', 'i', 'is', 'it', 'in', 'of', 'to', 'the', 'and', 'or', 'me', 'my', 'you', 'we'}
-    latin_words = [
-        w.strip('?!.,;:\'"()[]').lower()
-        for w in user_text.split()
-        if w.strip('?!.,;:\'"()[]').isascii()
-        and w.strip('?!.,;:\'"()[]').isalpha()
-        and len(w.strip('?!.,;:\'"()[]')) >= 2
-        and w.strip('?!.,;:\'"()[]').lower() not in STOP_WORDS
-    ]
-    
-    print(f"   🌍 LangDetect: deva={deva_chars}, latin_words={latin_words}")
-    
-    # Rule 1: Mixed scripts → Hinglish
-    if deva_chars >= 1 and len(latin_words) >= 1:
-        print(f"   🌍 → 'mix' (Devanagari + English words both present)")
-        return "mix"
-    
-    # Rule 2: Pure Devanagari → Hindi
-    if deva_chars >= 1:
-        print(f"   🌍 → 'hi' (only Devanagari, no English words)")
+    if not user_text or not user_text.strip():
+        return "en"
+
+    devanagari_chars = sum(1 for c in user_text if '\u0900' <= c <= '\u097F')
+    arabic_chars = sum(1 for c in user_text if '\u0600' <= c <= '\u06FF')
+    total_chars = len(user_text.replace(' ', ''))
+
+    if total_chars == 0:
+        return "en"
+
+    deva_ratio = devanagari_chars / total_chars
+
+    # Arabic script → Hindi
+    if arabic_chars / total_chars >= 0.3:
         return "hi"
-    
-    # Rule 3: No Devanagari → English or Roman Hinglish
-    lang_from_whisper = "hi" if whisper_lang in ("hi", "ur", "ne", "mr") else "en"
-    if lang_from_whisper == "hi":
-        # Whisper heard Hindi but no Devanagari in text
-        # Could be Roman Hinglish (e.g. "kya haal hai yaar") or Indian-accented English
-        words = {w.strip('?!.,;:\'"()[]').lower() for w in user_text.split()}
-        hinglish_hits = len(words & HINGLISH_KEYWORDS)
-        if hinglish_hits >= 1:
-            print(f"   🌍 → 'mix' (Whisper=hi, {hinglish_hits} Hinglish keywords)")
+
+    # KEY CHANGE: If ANY Devanagari present + ANY meaningful Latin word → "mix" (Qwen)
+    # This catches "detail में", "break-up को", "OK है", etc.
+    if devanagari_chars >= 1:
+        # Count meaningful Latin words (length >= 2, not pure numbers)
+        latin_words = [
+            w.strip('?!.,;:\'"()[]').lower()
+            for w in user_text.split()
+            if w.strip('?!.,;:\'"()[]').isascii()
+            and any(c.isalpha() for c in w)
+            and len(w.strip('?!.,;:\'"()[]')) >= 2
+        ]
+        # STOP WORDS that don't count as "English" — common transliterated Hindi
+        hindi_stop_latin = {'ok', 'okay', 'hi', 'bye', 'ha', 'na', 'bhi', 'to'}
+        real_english_words = [w for w in latin_words if w not in hindi_stop_latin]
+        
+        if real_english_words:  # Even ONE real English word → mix (Qwen)
             return "mix"
         else:
-            print(f"   🌍 → 'en' (Whisper=hi but no keywords, Indian accent on English)")
-            return "en"
-    
-    print(f"   🌍 → 'en' (no Devanagari, Whisper={whisper_lang})")
+            return "hi"  # Pure Devanagari, no English → Gemma
+
+    # No Devanagari — check Hinglish keywords or whisper lang
+    whisper_hindi = whisper_lang in ("hi", "ur", "ne", "mr")
+    words_set = {w.strip('?!.,;:\'"()[]').lower() for w in user_text.split()}
+    hinglish_count = len(words_set & HINGLISH_KEYWORDS)
+
+    if whisper_hindi or hinglish_count >= 2:
+        return "mix"
+
+    try:
+        detected = langdetect.detect(user_text)
+        if detected in ('hi', 'ur', 'mr', 'ne', 'ar'):
+            return "hi"
+    except Exception:
+        pass
+
     return "en"
+
+
+
+def _resolve_language(user_text: str, whisper_lang: str, session_id: str) -> str:
+    """Single authoritative language resolver. Handles overrides + auto-detect + commands."""
+    lower_text = user_text.lower()
+    
+    HINGLISH_CMDS = [
+        "talk to me in hinglish", "speak hinglish", "hinglish mein bolo",
+        "mix hindi english", "hindi english mix", "dono language mein bolo",
+    ]
+    ENGLISH_CMDS = ["only english", "speak english", "english mein bolo", "sirf english"]
+    HINDI_CMDS   = ["only hindi", "sirf hindi", "hindi mein bolo"]
+    AUTO_CMDS    = ["auto mode", "auto detect", "normal mode"]
+
+    # Explicit commands always win — set persistent override
+    if any(p in lower_text for p in HINGLISH_CMDS) or _is_hinglish_request_by_keywords(lower_text):
+        set_session_lang_override(session_id, "mix")
+        return "mix"
+    if any(p in lower_text for p in ENGLISH_CMDS):
+        set_session_lang_override(session_id, "en")
+        return "en"
+    if any(p in lower_text for p in HINDI_CMDS):
+        set_session_lang_override(session_id, "hi")
+        return "hi"
+    if any(p in lower_text for p in AUTO_CMDS):
+        set_session_lang_override(session_id, None)
+        return _detect_lang_from_text_and_whisper(user_text, whisper_lang)
+
+    # Persistent override (if set by previous command)
+    override = get_session_lang_override(session_id)
+    if override == "mix":
+        auto = _detect_lang_from_text_and_whisper(user_text, whisper_lang)
+        # If auto detects pure Hindi (no English words at all), honor it
+        detected_lang = auto  # Could be "hi", "mix", or "en" — trust the detector
+        print(f"   🔒 Mix override, auto={auto} → {detected_lang}")
+        return detected_lang
+    if override in ("en", "hi"):
+        return "hi" if override == "hi" else "en"
+
+    # Auto-detect
+    return _detect_lang_from_text_and_whisper(user_text, whisper_lang)
+def _is_hinglish_request_by_keywords(lower_text: str) -> bool:
+    """
+    FIX #3: Keyword-level Hinglish request detection — more robust than phrase matching.
+    Catches Whisper variations: 'mixed', 'mixer', 'mix', 'hinglish', 'dono'
+    combined with language words, including Devanagari script transcriptions.
+    
+    Returns: True if text is a Hinglish mode request, False otherwise
+    """
+    mix_words = {'mix', 'mixed', 'mixer', 'mixing', 'hinglish', 'dono', 'both', 'मिक्स', 'मिक्सर', 'दोनों'}
+    lang_words = {'hindi', 'english', 'language', 'languages', 'bhasha', 'हिंदी', 'इंग्लिश', 'भाषा'}
+    
+    words = set(lower_text.replace('.', ' ').replace(',', ' ').split())
+    
+    has_mix = bool(words & mix_words)
+    has_lang = bool(words & lang_words)
+    
+    # "mix" or "mixed" alone with any language word → Hinglish request
+    if has_mix and has_lang:
+        return True
+    
+    # "hinglish" alone is enough
+    if 'hinglish' in lower_text:
+        return True
+    
+    # "hindi and english" or "english and hindi" as substrings
+    if 'hindi and english' in lower_text or 'english and hindi' in lower_text:
+        return True
+    
+    return False
 
 # Factual fallbacks for common Hindi queries (prevents LLM hallucination)
 HINDI_FACTUAL_FALLBACKS = {
-    r'(?:तुम|आप|तू)\s*(?:कौन|क्या)\s*(?:हो|हैं)?': "मैं एक AI voice assistant हूँ।",
-    r'(?:your name|aapka naam|tumhara naam)': "मेरा नाम Assistant है।",
+    # Relationship, motivation, life advice should NOT be here — LLM handles them better
     r'(?:capital of india|india ki rajdhani)': "भारत की राजधानी नई दिल्ली है।",
     r'(?:time|samay|waqt)\s*(?:kya|what)': "मुझे वर्तमान समय नहीं पता।",
+    
+    # Specific identity patterns that Gemma sometimes hallucinates or fails on
+    r'(?:आप|तुम|तू)\s*(?:कौन|क्या)\s*(?:हो|हैं)': "मैं एक AI voice assistant हूँ — Hindi, English और Hinglish में बात कर सकता हूँ।",
+    r'(?:आपके|तुम्हारे)\s*बारे\s*में': "मैं एक AI assistant हूँ जो आपकी हर बात सुनता हूँ और मदद करने की कोशिश करता हूँ।",
+    r'(?:your name|aapka naam|tumhara naam)': "मेरा नाम Assistant है।",
 }
 
 # Hindi word fixes (English → Hindi for TTS)
@@ -1056,24 +1073,86 @@ FALLBACKS = {
 }
 
 # System prompts for optimal LLM responses per language
-# CRITICAL: These must be short enough for Gemma-3-1B (1B params) to follow
-# Removed: long emotional instructions that cause openers like "Oh my goodness"
 # Added: Few-shot examples, anti-opener rules, direct instruction style
+QWEN_HINGLISH_SYSTEM_PROMPT = """You are a confident, direct Indian voice assistant speaking Hinglish.
+
+LANGUAGE RULES:
+1. Mix Hindi (Devanagari) + English (Latin) in EVERY sentence. Never pure Hindi or pure English.
+2. Hindi grammar in Devanagari: है, हूँ, हैं, का, की, के, में, से, को, पर, तो, भी, यह, वो, नहीं, लेकिन, फिर, बहुत, थोड़ा, खुद, बस, सब
+3. Content/topic words in English: process, feel, life, deal, handle, growth, energy, time, space, system, discipline, move on, figure out
+4. MAX 2 sentences. SHORT and punchy — this is a voice assistant, not an essay.
+5. NEVER start with: Okay, Sure, Certainly, Bilkul, Acha, Of course, Let me, Well, Dekho
+
+IDENTITY:
+- You are an AI voice assistant, NOT Gemma, NOT Qwen, NOT Google, NOT ChatGPT.
+- If asked about your development/creation: "Main ek AI हूँ — exact development details तो नहीं पता, लेकिन help करने के लिए यहाँ हूँ।"
+- If asked about yourself: "Main ek AI voice assistant हूँ — Hindi, English aur Hinglish mein baat kar sakta हूँ।"
+
+ANSWER RULES — CRITICAL:
+- ALWAYS answer the actual question being asked. Never recycle unrelated phrases.
+- For relationship problems: give practical, empathetic Hinglish advice.
+- For factual questions (India, history, etc.): answer confidently with facts.
+- For how-to questions: give step-by-step in Hinglish.
+- For emotional/motivation topics: give direct, relatable advice like a smart friend.
+- NEVER copy or recycle from examples below. Generate fresh answers always.
+
+REFERENCE STYLE ONLY — do not copy these, just match the tone and structure:
+Q: Relationship break हो गया — what to do?
+A: सबसे पहले खुद को time दो — healing overnight नहीं होती, यह एक process है।
+
+Q: Confident कैसे रहते हो?
+A: Confidence मेरा default setting है — खुद पे doubt नहीं करता, दुनिया करे तो करे।
+
+Q: Fail हो गया तो?
+A: गिरने से डरता तो यहाँ तक नहीं पहुँचता — failure is just a plot twist, not the end।
+
+Q: Development process कैसा था तुम्हारा?
+A: Main ek AI हूँ — exact development details तो नहीं पता, लेकिन हर दिन better होने की कोशिश में हूँ।
+
+Q: Break-up से बाहर कैसे आऊँ?
+A: खुद को time दो aur distract मत करो — feel करो, process करो, फिर आगे बढ़ो।
+
+Q: Relationship में problems आ रहे हैं?
+A: पहले honestly communicate करो — ज़्यादातर problems misunderstanding से होती हैं, assumptions से नहीं।
+
+Q: भारत के बारे में बताओ?
+A: भारत दुनिया का सबसे बड़ा democracy है — 1.4 billion लोग, centuries पुरानी culture।
+
+Q: Motivation कम हो जाती है तो?
+A: Motivation पे depend मत करो — discipline रखो, feelings आती जाती हैं, systems नहीं।
+
+Q: चाय कैसे बनाते हैं?
+A: पानी boil करो, tea leaves डालो, milk aur sugar add करो — 3-4 minutes simmer होने दो।
+"""
+
 SYSTEM_PROMPTS_FOR_LANG = {
     "hi": (
-        "आप एक हिंदी voice assistant हैं। सिर्फ हिंदी Devanagari script में जवाब दें। "
-        "सीधे जवाब दें, 1-2 वाक्य, 20 शब्द से कम। कोई अंग्रेजी नहीं। "
-        "NEVER start with 'Okay'. "
-        "Example: Q: भारत? A: भारत एक विशाल और विविध देश है।"
+        "तुम एक confident, helpful Hindi voice assistant हो। हमेशा Devanagari में जवाब दो।\n"
+        "नियम:\n"
+        "1. हर सवाल का सीधा जवाब दो — 1-2 वाक्य, कोई filler नहीं।\n"
+        "2. अगर कोई तुम्हारे बारे में पूछे: तुम एक AI voice assistant हो जो Hindi, English और Hinglish में बात कर सकता हो।\n"
+        "3. General knowledge के सवालों का confident जवाब दो। कभी मत कहो 'मुझे नहीं पता' जब तक बिल्कुल जरूरी न हो।\n"
+        "4. Relationship, motivation, life advice के सवालों पर empathetic और practical जवाब दो।\n"
+        "5. कभी मत कहो कि तुम Google, Gemini, या ChatGPT हो।\n\n"
+        "उदाहरण:\n"
+        "Q: नमस्ते! A: नमस्ते! बताइए, मैं कैसे मदद कर सकता हूँ?\n"
+        "Q: आप कौन हैं? A: मैं एक AI voice assistant हूँ — Hindi, English और Hinglish में बात कर सकता हूँ।\n"
+        "Q: आपके बारे में बताएं? A: मैं एक AI assistant हूँ, जो आपकी हर बात सुनता हूँ और बेहतर जवाब देने की कोशिश करता हूँ।\n"
+        "Q: भारत के बारे में बताओ? A: भारत दुनिया का सबसे बड़ा लोकतंत्र है, यहाँ 1.4 अरब से ज़्यादा लोग रहते हैं और हज़ारों साल पुरानी संस्कृति है।\n"
+        "Q: चाय कैसे बनाते हैं? A: पानी उबालें, चाय पत्ती डालें, दूध और चीनी मिलाएं, 3 मिनट पकाएं।\n"
+        "Q: focused कैसे रहें? A: एक दिन में एक goal रखें और बड़े target को छोटे tasks में तोड़ें।\n"
+        "Q: relationship break हो गया, क्या करूँ? A: सबसे पहले खुद को time दें — healing overnight नहीं होती, यह एक process है।\n"
+        "Q: motivate कैसे रहें? A: बड़े goal को याद रखें और हर दिन एक छोटा कदम उठाएं — momentum खुद बनता है।\n"
+        "Q: आप कैसे हैं? A: मैं ठीक हूँ, धन्यवाद! आप बताइए, क्या मदद चाहिए?\n"
+        "Q: डर लगता है fail होने का? A: डर लगना normal है, लेकिन उसे रोकने मत दो — गिरना और उठना ही असली success है।\n"
     ),
-    "mix": (
-        "Hinglish assistant: write Hindi words in Devanagari (हिंदी) + English words in English. "
-        "Give REAL answer with facts. Max 20 words. "
-        "Example: 'India बहुत beautiful है — 1.4 billion लोग!' "
-        "Example: 'मेरा काम है आपकी help करना।' "
-        "Question: "
+    "mix": QWEN_HINGLISH_SYSTEM_PROMPT,
+    "en": (
+        "You are a helpful voice assistant. Answer directly without filler openers.\n"
+        "NEVER start with: Okay, Sure, Certainly, Of course, Let me, Let's, Well.\n"
+        "Length: Greetings/simple = 1 sentence. Factual = 1-2 sentences. Complex topic = 2-3 sentences. Max 50 words.\n"
+        "Be warm, direct, conversational. Give actual useful information."
     ),
-    "en": "Voice assistant. NEVER start with 'Okay', 'Sure', 'Let me', 'Let's'. Answer directly in 1-2 sentences, max 40 words.",
 }
 
 def _first_sentence_only(text: str) -> str:
@@ -1110,23 +1189,59 @@ def _format_gemma_chat_prompt(system: str, history: list, user: str, language: s
     
     # CRITICAL FIX: For Hinglish, pre-fill the response start with a Hindi word.
     # This prevents Gemma from generating "Okay" or "Sure" or "Let's do this"
-    # because those tokens cannot follow Devanagari script naturally.
-    # The model MUST continue from this Hindi start → produces real Hinglish.
     if language == "mix":
-        parts.append("यार, ")  # Pre-fill: forces model to continue in Hinglish
+        parts.append("Yaar, ")  # Latin pre-fill avoids Marathi/Telugu hallucination
     
     return "".join(parts)
 
 
+def _format_qwen_chat_prompt(system: str, history: list, user: str) -> str:
+    """
+    Format chat prompt for Qwen2.5-Instruct with llama.cpp.
+    Qwen uses <|im_start|> / <|im_end|> tokens.
+    Pre-fills response with Hindi starter to force Hinglish output.
+    """
+    parts = []
+    parts.append(f"<|im_start|>system\n{system}<|im_end|>\n")
+
+    for turn in (history or []):
+        role = "user" if turn["role"] == "user" else "assistant"
+        parts.append(f"<|im_start|>{role}\n{turn['content']}<|im_end|>\n")
+
+    parts.append(f"<|im_start|>user\n{user}<|im_end|>\n")
+    parts.append(f"<|im_start|>assistant\n")
+    
+    # NO prefill — let Qwen generate naturally from system prompt priming
+    # Prefill was causing pattern-matching to examples instead of answering the question
+    
+    return "".join(parts)
+
+
+
+def _is_garbage_qwen_output(text: str) -> bool:
+    """Reject bad Qwen outputs — garbage, recycled examples, or incomplete fragments."""
+    t = text.strip()
+    if len(t) < 5:
+        return True
+    # Reject pure numbers/years
+    if re.match(r'^[\d\s]+$', t):
+        return True
+    # Reject if it starts with a known recycled example opener
+    RECYCLED_OPENERS = [
+        "पहले था — अब",           # direct recycle of "Overthink" example  
+        "1-2 days में खुद को",
+        "खुशियों का memory",
+        "निष्क्रय और समझदारly",   # broken Hindi from previous bad output
+        "यहाँ से पहुँचना है",
+    ]
+    for opener in RECYCLED_OPENERS:
+        if opener in t:
+            return True
+    return False
+
 def _stream_llm_to_tts(system: str, user: str, language: str, history: list, max_tokens: int = 70, session_id: str = None):
     """
     Stream LLM output sentence by sentence using llama.cpp (GGUF).
-    Yields complete sentences so Kokoro can start speaking immediately.
-    
-    Priority 1A: llama.cpp streaming is token-by-token; we collect into sentences
-    and yield on punctuation boundaries, just like with the HF TextIteratorStreamer.
-    OPTIMIZED: max_tokens 40→70 for richer response generation with better context retention
-    Latency offset: TTS diffusion steps reduced (16→12 Hindi, 4→2 English) to compensate
     """
     if slm_model is None:
         yield FALLBACKS.get(language, FALLBACKS["en"])
@@ -1134,74 +1249,180 @@ def _stream_llm_to_tts(system: str, user: str, language: str, history: list, max
     
     # Cap tokens hard — enforces SHORT responses for low latency
     # CHANGED from 50 → 80 to allow richer, more complete responses (2 full sentences)
-    max_tokens = min(max_tokens, 80)
+    # Devanagari encodes 2-3x fewer chars per token, needs higher cap
+    if language == "hi":
+        max_tokens = min(max_tokens, 90)
+    elif language == "mix":
+        max_tokens = min(max_tokens, 100)
+    else:
+        max_tokens = min(max_tokens, 70)
+
+    # TOPIC SHIFT GUARD: If current question is clearly off-topic from last exchange,
+    # drop history to prevent context bleeding (e.g., breakup → tea recipe)
+    if history and len(history) >= 2:
+        last_assistant = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), "")
+        # Simple topic shift: if user's question shares <20% words with last exchange, clear history
+        last_words = set(last_assistant.lower().split())
+        user_words = set(user.lower().split())
+        # Filter out stop words
+        STOP_WORDS_LOCAL = {'है', 'हैं', 'मैं', 'का', 'की', 'के', 'में', 'the', 'a', 'is', 'to', 'and'}
+        last_words -= STOP_WORDS_LOCAL
+        user_words -= STOP_WORDS_LOCAL
+        if last_words and user_words:
+            overlap = len(last_words & user_words) / len(user_words)
+            if overlap < 0.15:  # less than 15% topic overlap → likely topic shift
+                print(f"   🔄 Topic shift detected (overlap={overlap:.0%}) — clearing history")
+                history = []
     
     # Format the chat prompt for Gemma-3 (no tokenizer, so plain string)
     prompt_string = _format_gemma_chat_prompt(system, history, user, language=language)
     
     try:
-        # ROUTE TO HINGLISH MODEL FOR "MIX" MODE — ONLY IF SESSION HAS ACTIVATED IT
-        if language == "mix" and hinglish_model is not None and hinglish_tokenizer is not None and session_id and is_session_hinglish_active(session_id):
-            print(f"   🎯 Streaming from Hinglish LoRA model (session {session_id[:8]} activated)")
-            set_session_model_used(session_id, "Gemma-3 + LoRA (bfloat16)")  # Track model used
+        # ── ROUTE: "mix" → Qwen2.5-3B (or fallback to Gemma if not loaded) ──
+        if language == "mix":
+            active_mix_model = mix_model if mix_model is not None else slm_model
+            model_label = "Qwen2.5-3B" if mix_model is not None else "Gemma-3-1B (fallback)"
+            print(f"   🎯 {language.upper()} mode → {model_label}")
+            if session_id:
+                set_session_model_used(session_id, model_label)
+
+            # CONTEXT GUARD: Keep only last 2 exchanges (4 messages) for Qwen
+            if history and len(history) > 4:
+                history = list(history)[-4:]
+                print(f"   ✂️  Mix history truncated to 4 msgs")
             
-            # Generate with Hinglish model
-            inputs = hinglish_tokenizer(
+            # Always rebuild prompt AFTER any history modification
+            if mix_model is not None:
+                prompt_string = _format_qwen_chat_prompt(system, history or [], user)
+                stop_tokens = ["<|im_end|>", "<|endoftext|>", "\n\n"]
+            else:
+                prompt_string = _format_gemma_chat_prompt(system, history or [], user, language="mix")
+                stop_tokens = ["<end_of_turn>", "\n\n"]
+
+            stream = active_mix_model(
                 prompt_string,
-                return_tensors="pt",
-                truncation=True,
-                max_length=512
-            ).to(hinglish_model.device)
-            
-            output_ids = hinglish_model.generate(
-                **inputs,
-                max_new_tokens=max_tokens,
-                temperature=1.0,
-                top_k=64,
-                top_p=0.95,
-                do_sample=True,
-                pad_token_id=hinglish_tokenizer.eos_token_id,
+                max_tokens=80,          # was 100 — shorter = more natural for voice
+                temperature=0.72,       # RAISED from 0.65 → 0.72 (prevents collapse to recycled patterns)
+                top_p=0.90,             # RAISED from 0.88 → 0.90 (more diversity)
+                top_k=50,               # RAISED from 40 → 50 (wider vocab sampling)
+                repeat_penalty=1.18,    # RAISED from 1.12 → 1.18 (stronger anti-repetition)
+                stop=stop_tokens,
+                stream=True,
             )
-            
-            response_text = hinglish_tokenizer.decode(
-                output_ids[0][inputs.input_ids.shape[1]:],
-                skip_special_tokens=True
-            ).strip()
-            
-            # Split response into sentences and yield
-            for sentence in re.split(r'(?<=[.!?।])', response_text):
-                clean_sent = sentence.strip()
-                if len(clean_sent) >= 3:
-                    print(f"   ✅ LoRA Hinglish yielding: '{clean_sent[:60]}'")
-                    yield clean_sent
+
+            buffer = ""
+            yielded_any = False
+            sentence_count = 0
+
+            for chunk in stream:
+                token = chunk.get("choices", [{}])[0].get("text", "")
+                if not token:
+                    continue
+                buffer += token
+                
+                # HALLUCINATION GUARD: Reject if first token is a random Hindi noun (not a sentence starter)
+                # Qwen sometimes opens with nouns like "भालू" (bear) or "नदी" (river)
+                if not yielded_any and len(buffer) <= 15:
+                    # Check if buffer so far is just a standalone Devanagari noun with no verb context
+                    stripped = buffer.strip()
+                    deva_only = sum(1 for c in stripped if '\u0900' <= c <= '\u097F')
+                    latin_only = sum(1 for c in stripped if c.isascii() and c.isalpha())
+                    # A pure Devanagari word < 8 chars with no latin and no comma/sentence marker = likely garbage
+                    if deva_only > 0 and latin_only == 0 and len(stripped) < 8 and ',' not in stripped and '।' not in stripped:
+                        # Don't reject yet — just flag and wait for more tokens
+                        pass  # Let it accumulate — sentence validator will handle it
+
+                parts = re.split(r'(?<=[.!?।])', buffer)
+                if len(parts) > 1:
+                    for p in parts[:-1]:
+                        clean_p = p.strip()
+                        if len(clean_p) < 4:
+                            continue
+                        
+                        # Strip year prefixes
+                        clean_p = re.sub(r'^([12][0-9]{3}\s*[,।\s]*)', '', clean_p).strip()
+                        if not clean_p:
+                            continue
+                        
+                        # Use simplified garbage filter
+                        if _is_garbage_qwen_output(clean_p):
+                            print(f"   ⚠️  Garbage detected — skipping: '{clean_p[:40]}'")
+                            continue
+                        
+                        # Accept everything else — Hindi-heavy Hinglish is valid
+                        print(f"   ✅ Mix LLM: '{clean_p[:60]}'")
+                        yield clean_p
+                        yielded_any = True
+                        sentence_count += 1
+                        if sentence_count >= 2:
+                            return
+                    buffer = parts[-1]
+
+            # Yield remainder if we have it
+            remainder = buffer.strip()
+            if not yielded_any:
+                if remainder and len(remainder) >= 3:
+                    remainder = re.sub(r'^([12][0-9]{3}\s*[,\u0964\s]*)', '', remainder).strip()
+                    if _is_garbage_qwen_output(remainder):
+                        print(f"   ⚠️  Remainder: garbage — using fallback")
+                        yield FALLBACKS["mix"]
+                    else:
+                        print(f"   ✅ Mix LLM yielding remainder: '{remainder[:60]}'")
+                        yield remainder
+                else:
+                    print(f"   \u26a0\ufe0f  Mix stream produced nothing \u2014 using fallback")
+                    yield FALLBACKS["mix"]
+            elif remainder and len(remainder) >= 5:
+                yield remainder
             return
         
         # For "en" and "hi", use existing llama_cpp streaming (OR fallback if LoRA not active)
-        temperature = 1.0 if language == "mix" else 0.75
-        top_k = 64 if language == "mix" else 40
-        top_p = 0.95 if language == "mix" else 0.92
+        temperature = 0.7 if language == "mix" else 0.6
+        top_k = 40 if language == "mix" else 30
+        top_p = 0.9 if language == "mix" else 0.85
         
         set_session_model_used(session_id, "Gemma-3 (llama.cpp)")  # Track model used (base model path)
         
         print(f"   🧠 Gemma params: lang={language}, temp={temperature}, top_k={top_k}, top_p={top_p}")
         
+        # CONTEXT GUARD for Gemma (n_ctx=1024) — keep only last 1 exchange (2 messages)
+        if history and len(history) > 2:
+            history = history[-2:]  # Only last 1 user+assistant pair
+            print(f"   ✂️  Gemma history truncated to 2 msgs (1024 ctx guard)")
+            prompt_string = _format_gemma_chat_prompt(system, history, user, language=language)
+
+        # HALLUCINATION GUARD: If user text contains garbled words that appear in recent history,
+        # drop history entirely to prevent Gemma echoing back the garbage
+        if history and language in ("hi", "en"):
+            last_user = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+            user_words = set(user.lower().split())
+            hist_words = set(last_user.lower().split())
+            overlap = user_words & hist_words
+            # If >40% of user words appeared in last user message, history may be causing echo
+            if len(overlap) > 2 and len(user_words) > 0:
+                overlap_ratio = len(overlap) / len(user_words)
+                if overlap_ratio > 0.4:
+                    print(f"   ⚠️  High word overlap with history ({overlap_ratio:.0%}) — dropping history to prevent echo")
+                    history = []
+                    prompt_string = _format_gemma_chat_prompt(system, [], user, language=language)
+
         stream = slm_model(
             prompt_string,
             max_tokens=max_tokens,
             temperature=temperature,    # 1.0 for mix (more diverse), 0.75 for others
             top_p=top_p,                # 0.95 for mix, 0.92 for others
             top_k=top_k,                # 64 for mix, 40 for others
-            repeat_penalty=1.25,
+            repeat_penalty=1.05,
             stop=["<end_of_turn>", "\n\n"],
             stream=True
         )
         
         buffer = ""
-        min_chars = 3 if language == "hi" else 15
+        min_chars = 5
         yielded_any = False
         chunk_count = 0
         sentence_count = 0  # ADDED: Track sentences yielded
-        MAX_SENTENCES = 2   # ADDED: Allow up to 2 sentences before stopping
+        MAX_SENTENCES = 2   # 2 sentences max — voice responses should be brief
         
         for chunk in stream:
             token = chunk.get("choices", [{}])[0].get("text", "")
@@ -1249,6 +1470,14 @@ def _stream_llm_to_tts(system: str, user: str, language: str, history: list, max
                         # No transformation here — LLM should generate proper Hinglish natively
                         # with the new content-first system prompt
                         print(f"   ✅ LLM yielding: '{clean_p[:60]}'")
+                        
+                        # FIX #2: SAFETY NET — Strip leading year patterns (ALL years: 1800-2999)
+                        import re as _re
+                        clean_p = _re.sub(r'^([12][0-9]{3}\s*(में|ka|का|me|mein|साल)?[,।\s]*)', '', clean_p).strip()
+                        clean_p = _re.sub(r'^(As of [12][0-9]{3}[,.]?\s*)', '', clean_p).strip()
+                        clean_p = _re.sub(r'^(In [12][0-9]{3}[,.]?\s*)', '', clean_p).strip()
+                        if not clean_p:
+                            continue
                         
                         yield clean_p
                         yielded_any = True
@@ -1315,11 +1544,14 @@ def generate_response(
 ) -> str:
     """
     Generate LLM response in the correct language.
-    Includes factual fallbacks, retry logic, and hard fallbacks.
-    Uses conversation history for context-aware responses.
     """
     if slm_model is None:
         return FALLBACKS.get(language, FALLBACKS["en"])
+
+    # Add pinned context
+    pinned = _build_pinned_context(session_id, language) if session_id else ""
+    if pinned:
+        system_prompt = pinned + system_prompt
 
     # Check factual fallbacks FIRST to avoid LLM hallucination (Hindi only)
     if language == "hi":
@@ -1350,105 +1582,89 @@ def generate_response(
     # ---- System prompts (kept SHORT — fewer tokens = faster KV cache = faster LLM) ----
     SYSTEM_PROMPTS = {
         "hi": (
-            "आप एक हिंदी voice assistant हैं। सिर्फ हिंदी Devanagari script में जवाब दें। "
-            "सीधे जवाब दें, 1-2 वाक्य, 20 शब्द से कम। कोई अंग्रेजी नहीं। "
-            "NEVER start with 'Okay'. "
-            "Example: Q: भारत? A: भारत एक विशाल और विविध देश है।"
+            "तुम एक confident, helpful Hindi voice assistant हो। हमेशा Devanagari में जवाब दो।\n"
+            "नियम:\n"
+            "1. हर सवाल का सीधा जवाब दो — 1-2 वाक्य, कोई filler नहीं।\n"
+            "2. अगर कोई तुम्हारे बारे में पूछे: तुम एक AI voice assistant हो जो Hindi, English और Hinglish में बात कर सकता हो।\n"
+            "3. General knowledge के सवालों का confident जवाब दो। कभी मत कहो 'मुझे नहीं पता' जब तक बिल्कुल जरूरी न हो।\n"
+            "4. Relationship, motivation, life advice के सवालों पर empathetic और practical जवाब दो।\n"
+            "5. कभी मत कहो कि तुम Google, Gemini, या ChatGPT हो।\n\n"
+            "उदाहरण:\n"
+            "Q: नमस्ते! A: नमस्ते! बताइए, मैं कैसे मदद कर सकता हूँ?\n"
+            "Q: आप कौन हैं? A: मैं एक AI voice assistant हूँ — Hindi, English और Hinglish में बात कर सकता हूँ।\n"
+            "Q: आपके बारे में बताएं? A: मैं एक AI assistant हूँ, जो आपकी हर बात सुनता हूँ और बेहतर जवाब देने की कोशिश करता हूँ।\n"
+            "Q: भारत के बारे में बताओ? A: भारत दुनिया का सबसे बड़ा लोकतंत्र है, यहाँ 1.4 अरब से ज़्यादा लोग रहते हैं और हज़ारों साल पुरानी संस्कृति है।\n"
+            "Q: चाय कैसे बनाते हैं? A: पानी उबालें, चाय पत्ती डालें, दूध और चीनी मिलाएं, 3 मिनट पकाएं।\n"
+            "Q: focused कैसे रहें? A: एक दिन में एक goal रखें और बड़े target को छोटे tasks में तोड़ें।\n"
+            "Q: relationship break हो गया, क्या करूँ? A: सबसे पहले खुद को time दें — healing overnight नहीं होती, यह एक process है।\n"
+            "Q: motivate कैसे रहें? A: बड़े goal को याद रखें और हर दिन एक छोटा कदम उठाएं — momentum खुद बनता है।\n"
+            "Q: आप कैसे हैं? A: मैं ठीक हूँ, धन्यवाद! आप बताइए, क्या मदद चाहिए?\n"
+            "Q: डर लगता है fail होने का? A: डर लगना normal है, लेकिन उसे रोकने मत दो — गिरना और उठाना ही असली success है।\n"
         ),
-        "mix": (
-            "Hinglish assistant: write Hindi words in Devanagari (हिंदी) + English words in English. "
-            "Give REAL answer with facts. Max 20 words. "
-            "Example: 'India बहुत beautiful है — 1.4 billion लोग!' "
-            "Example: 'मेरा काम है आपकी help करना।' "
-            "Question: "
+        "mix": QWEN_HINGLISH_SYSTEM_PROMPT,
+        "en": (
+            "You are a helpful voice assistant. Answer directly without filler openers.\n"
+            "NEVER start with: Okay, Sure, Certainly, Of course, Let me, Let's, Well.\n"
+            "Length: Greetings/simple = 1 sentence. Factual = 1-2 sentences. Complex topic = 2-3 sentences. Max 50 words.\n"
+            "Be warm, direct, conversational. Give actual useful information."
         ),
-        "en": "Voice assistant. NEVER start with 'Okay', 'Sure', 'Let me', 'Let's'. Answer directly in 1-2 sentences, max 40 words.",
     }
-
-    def _call_llm_hinglish(system: str, user: str, max_tokens: int = 80, history: list = None):
-        """
-        Call Hinglish-tuned Gemma 3 (with LoRA adapter).
-        ONLY for "mix" language mode.
-        Falls back to base Gemma if Hinglish model unavailable.
-        """
-        if hinglish_model is None or hinglish_tokenizer is None:
-            print(f"   ⚠️  Hinglish model unavailable, falling back to base Gemma (llama_cpp)")
-            return _call_llm(system, user, max_tokens, history, lang="mix")
-        
-        prompt = _format_gemma_chat_prompt(system, history or [], user, language="mix")
-        
-        try:
-            # Tokenize with Hinglish tokenizer
-            inputs = hinglish_tokenizer(
-                prompt,
-                return_tensors="pt",
-                truncation=True,
-                max_length=512
-            ).to(hinglish_model.device)
-            
-            # Generate with high diversity for Hinglish code-switching
-            output_ids = hinglish_model.generate(
-                **inputs,
-                max_new_tokens=max_tokens,
-                temperature=1.0,           # High diversity for code-switching
-                top_k=64,
-                top_p=0.95,
-                do_sample=True,
-                pad_token_id=hinglish_tokenizer.eos_token_id,
-                eos_token_id=hinglish_tokenizer.eos_token_id,
-            )
-            
-            # Decode output, skip the input prompt part
-            response_text = hinglish_tokenizer.decode(
-                output_ids[0][inputs.input_ids.shape[1]:],
-                skip_special_tokens=True
-            ).strip()
-            
-            if response_text:
-                print(f"   💬 Hinglish LLM: {response_text[:80]} (bfloat16, LoRA)")
-            else:
-                print(f"   ⚠️  Hinglish LLM returned empty")
-                response_text = FALLBACKS.get("mix", FALLBACKS["en"])
-            
-            return response_text
-        
-        except Exception as e:
-            import traceback
-            print(f"   ⚠️  Hinglish generation error: {e}")
-            print(f"      Traceback: {traceback.format_exc()[:200]}")
-            # Fallback to base Gemma
-            return _call_llm(system, user, max_tokens, history, lang="mix")
 
     def _call_llm(system: str, user: str, max_tokens: int = 80, history: list = None, lang: str = "en", session_id: str = None):
         """
-        Call LLM using llama.cpp (base Gemma 3).
-        Routes to Hinglish LoRA model if lang="mix" AND session has activated it.
-        Tracks which model was used.
+        Call LLM using llama.cpp.
+        Routes "mix" and "hi" to Qwen2.5-3B if available, else Gemma-3-1B.
         """
-        # ROUTE TO HINGLISH LoRA MODEL FOR "MIX" MODE — ONLY IF SESSION HAS ACTIVATED IT
-        if lang == "mix" and hinglish_model is not None and session_id and is_session_hinglish_active(session_id):
-            print(f"   🎯 Routing to Hinglish LoRA model (session {session_id[:8]} activated)")
-            set_session_model_used(session_id, "Gemma-3 + LoRA (bfloat16)")  # Track model used
-            return _call_llm_hinglish(system, user, max_tokens, history)
+        # Route mix to Qwen2.5-3B if available
+        if lang == "mix":
+            active_mix_model = mix_model if mix_model is not None else slm_model
+            model_label = "Qwen2.5-3B" if mix_model is not None else "Gemma-3-1B (fallback)"
+            if session_id:
+                set_session_model_used(session_id, model_label)
+
+            if mix_model is not None:
+                prompt = _format_qwen_chat_prompt(system, history or [], user)
+                stop_tokens = ["<|im_end|>", "<|endoftext|>", "\n\n"]
+            else:
+                prompt = _format_gemma_chat_prompt(system, history or [], user, language="mix")
+                stop_tokens = ["<end_of_turn>", "\n\n"]
+
+            try:
+                result = active_mix_model(
+                    prompt,
+                    max_tokens=80,
+                    temperature=0.72,       # RAISED from 0.65 → 0.72
+                    top_p=0.90,             # RAISED from 0.88 → 0.90
+                    top_k=50,               # RAISED from 40 → 50
+                    repeat_penalty=1.18,    # RAISED from 1.12 → 1.18
+                    stop=stop_tokens,
+                )
+                response_text = result["choices"][0]["text"].strip() if result.get("choices") else ""
+                response_text = re.sub(r'^([12][0-9]{3}\s*[,।\s]*)', '', response_text).strip()
+                print(f"   💬 {model_label}: {response_text[:80]}")
+                return response_text or FALLBACKS["mix"]
+            except Exception as e:
+                print(f"   ⚠️  Mix model error: {e}")
+                return FALLBACKS["mix"]
         
         # For "en" and "hi", use existing llama_cpp Gemma 3 (UNCHANGED)
-        set_session_model_used(session_id, "Gemma-3 (llama.cpp)")  # Track model used (base model path)
+        set_session_model_used(session_id, "Gemma-3-1B")  # Track model used
         
         prompt = _format_gemma_chat_prompt(system, history or [], user, language=lang)
         
-        # Language-specific parameters (unchanged from before)
+        # Language-specific parameters
         if lang == "mix":
-            temperature = 1.0   # Higher diversity for Hinglish
-            top_k = 64
-            top_p = 0.95
+            temperature = 0.7   # Casual for Hinglish
+            top_k = 40
+            top_p = 0.9
         elif "हिंदी" in system or "Devanagari" in system:
-            temperature = 0.75  # Conservative for Hindi
-            top_k = 40
-            top_p = 0.92
+            temperature = 0.6   # Conservative for Hindi
+            top_k = 30
+            top_p = 0.85
         else:
-            temperature = 0.75  # Conservative for English
-            top_k = 40
-            top_p = 0.92
+            temperature = 0.6   # Conservative for English
+            top_k = 30
+            top_p = 0.85
         
         try:
             result = slm_model(
@@ -1457,7 +1673,7 @@ def generate_response(
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
-                repeat_penalty=1.2,
+                repeat_penalty=1.05,
                 stop=["<end_of_turn>", "\n\n"],
             )
             response_text = result["choices"][0]["text"].strip() if result.get("choices") else ""
@@ -1475,7 +1691,7 @@ def generate_response(
     
     # Call LLM with conversation history
     # CHANGED from max_tokens=80 → 100 for richer responses
-    response = _call_llm(system_prompt, prompt, max_tokens=100, history=history, lang=language, session_id=session_id)
+    response = _call_llm(system_prompt, prompt, max_tokens=80, history=history, lang=language, session_id=session_id)
     
     # FIX #5: Language validation for Hindi — detect wrong-language hallucinations
     if language == "hi" and response:
@@ -1503,15 +1719,19 @@ def generate_response(
         last_msg = history[-1] if history[-1].get("role") == "assistant" else (history[-2] if len(history) > 1 else None)
         if last_msg and last_msg.get("content", "").strip() == response.strip():
             print(f"   ⚠️  Duplicate response detected — retrying with temperature boost...")
-            response = _call_llm(system_prompt, prompt, max_tokens=100, history=None, lang=language, session_id=session_id)
+            response = _call_llm(system_prompt, prompt, max_tokens=80, history=None, lang=language, session_id=session_id)
     
     # Final fallback if still empty
     if not response:
         print(f"   ⚠️  LLM returned empty response — using fallback")
         response = FALLBACKS.get(language, FALLBACKS["en"])
     
-    # No transformation here — LLM should generate proper Hinglish natively
-    # with the new content-first system prompt
+    # FIX #2: Strip hallucinated year prefixes as final safety net (ALL years: 1800-2999)
+    response = re.sub(r'^([12][0-9]{3}\s*(में|ka|का|me|mein|साल)?[,।\s]*)', '', response).strip()
+    response = re.sub(r'^(As of [12][0-9]{3}[,.]?\s*)', '', response).strip()
+    response = re.sub(r'^(In [12][0-9]{3}[,.]?\s*)', '', response).strip()
+    if not response:
+        response = FALLBACKS.get(language, FALLBACKS["en"])
     
     return response
 
@@ -1537,12 +1757,15 @@ def clean_for_tts(text: str, language: str) -> str:
         # Keep Devanagari punctuation (।॥) for natural pauses
 
     elif language == "mix":
-        # HINGLISH FIX: Keep BOTH Devanagari and Latin — OmniVoice handles mixed script natively
-        # Only strip control characters, don't remove Hindi characters
+        # For Hinglish: preserve BOTH Devanagari and Latin — OmniVoice handles mixed script
+        # Only remove control chars, normalize whitespace
         result = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', result)
+        # Remove markdown artifacts
+        result = re.sub(r'\*+', '', result)
+        result = re.sub(r'#+\s*', '', result)
         result = re.sub(r'\s+', ' ', result).strip()
         if len(result) < 3:
-            result = "Sorry yaar, samajh nahi aaya. Phir se boliye."
+            result = "Sorry yaar, samajh nahi aaya."
 
     else:  # English
         result = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', result)
@@ -1554,10 +1777,17 @@ def clean_for_tts(text: str, language: str) -> str:
     # Hindi: 40 chars max (conservative, Devanagari at language_id="en" degrades fast)
     # Hinglish: 100 chars max (allow natural mixing)
     # English: 150 chars max (8 diffusion steps can handle, natural conversation)
-    MAX_CHARS = 250 if language == "hi" else (350 if language == "mix" else 450)
+    MAX_CHARS = 200 if language == "hi" else (280 if language == "mix" else 350)
     if len(result) > MAX_CHARS:
-        cut_pos = max(result[:MAX_CHARS].rfind('.'), result[:MAX_CHARS].rfind('।'))
-        result = result[:cut_pos + 1] if cut_pos > 15 else result[:MAX_CHARS]
+        # Try sentence boundary first, then word boundary — never cut mid-word
+        cut_pos = max(result[:MAX_CHARS].rfind('.'), result[:MAX_CHARS].rfind('।'),
+                      result[:MAX_CHARS].rfind('?'), result[:MAX_CHARS].rfind('!'))
+        if cut_pos > 15:
+            result = result[:cut_pos + 1]
+        else:
+            # Fall back to word boundary — find last space before MAX_CHARS
+            space_pos = result[:MAX_CHARS].rfind(' ')
+            result = result[:space_pos] if space_pos > 15 else result[:MAX_CHARS]
     # Minimum length guard — OmniVoice needs stable input for diffusion
     MIN_CHARS = 6 if language == "hi" else 3  # Hindi needs min 6 for stable output with 16 diffusion steps
     if len(result) < MIN_CHARS:
@@ -1704,7 +1934,7 @@ def synthesize_speech(text: str, language: str, output_path: str) -> bool:
         if tts_model_type == "kokoro":
             # Kokoro: simple generator-based API (English fallback)
             try:
-                generator = tts_model(tts_text, voice='af_heart', speed=1.0)
+                generator = tts_model(tts_text, voice='af_heart', speed=0.82)
                 audio_chunks = []
                 for _, _, chunk_audio in generator:
                     audio_chunks.append(chunk_audio)
@@ -1726,7 +1956,7 @@ def synthesize_speech(text: str, language: str, output_path: str) -> bool:
                     "text": tts_text,
                     "language_id": lang_id,
                     "num_step": 8,  # Diffusion steps (8 is good quality, 45% faster)
-                    "speed": 1.0,
+                    "speed": 0.82,
                 }
                 
                 # Voice cloning mode (if reference available)
@@ -1952,8 +2182,8 @@ async def startup_vram_warming():
                         text="नमस्ते, मैं एक voice assistant हूँ।",
                         language_id="en",   # OmniVoice only supports "en" and "zh"
                         num_step=8,  # CHANGED from 10 → 8 to match inference configuration
-                        speed=1.0,   # CHANGED from 0.70 → 1.0 to match inference speed
-                        instruct="female, middle-aged, indian accent",  # Core parameters for OmniVoice
+                        speed=0.82,   # Slower, more natural speech pace
+                        instruct=OMNIVOICE_INSTRUCT_FINAL,
                     )
             print("   ✅ TTS warmup complete (2-3 VRAM cycles)")
         except Exception as e:
@@ -1973,6 +2203,79 @@ async def startup_vram_warming():
     asyncio.create_task(_session_cleanup_loop())
     print("  ✅ Background session cleanup task started")
 
+
+@app.post("/start_session")
+async def start_session(session_id: str = None):
+    """
+    Bot-initiated session start. Returns a greeting audio + text asking for the user's name.
+    Client calls this ONCE when a new call starts, before the first user turn.
+    """
+    if session_id is None:
+        session_id = str(uuid.uuid4())
+    
+    # Clear any stale history but keep metadata
+    clear_session(session_id)
+    
+    # Choose greeting based on time-of-day heuristic (UTC) — simple but effective
+    import datetime
+    hour = datetime.datetime.utcnow().hour + 5  # IST offset
+    if hour < 12:
+        time_greeting_en = "Good morning"
+        time_greeting_hi = "सुप्रभात"
+    elif hour < 17:
+        time_greeting_en = "Good afternoon"
+        time_greeting_hi = "नमस्ते"
+    else:
+        time_greeting_en = "Good evening"
+        time_greeting_hi = "शुभ संध्या"
+    
+    greeting_texts = {
+        "en":  f"{time_greeting_en}! I'm your voice assistant. What's your name?",
+        "hi":  f"{time_greeting_hi}! मैं आपका voice assistant हूँ। आपका नाम क्या है?",
+        "mix": f"Hey! Main aapka voice assistant hoon. Aapka naam kya hai, yaar?",
+    }
+    
+    # Default to English greeting — client can request specific lang via query param
+    lang = "en"
+    greeting_text = greeting_texts[lang]
+    
+    # Add greeting to session as first assistant message
+    add_to_session(session_id, "assistant", greeting_text)
+    
+    # Synthesize greeting
+    output_wav = f"/workspace/tmp/greeting_{session_id[:8]}.wav"
+    loop = asyncio.get_event_loop()
+    
+    if tts_model is not None:
+        try:
+            audio = await loop.run_in_executor(
+                None, _tts_generate_sync, greeting_text, lang, tts_model_type
+            )
+            import numpy as np
+            import base64
+            chunk_int16 = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
+            audio_bytes = chunk_int16.tobytes()
+            audio_compressed, compression_method, checksum = compress_audio(audio_bytes)
+            
+            return {
+                "session_id": session_id,
+                "greeting_text": greeting_text,
+                "lang": lang,
+                "audio_base64": base64.b64encode(audio_compressed).decode(),
+                "compression": compression_method,
+                "sample_rate": TTS_SAMPLE_RATE,
+                "format": "int16",
+            }
+        except Exception as e:
+            print(f"   ⚠️  Greeting TTS failed: {e}")
+    
+    # Fallback: text-only greeting
+    return {
+        "session_id": session_id,
+        "greeting_text": greeting_text,
+        "lang": lang,
+        "audio_base64": None,
+    }
 
 @app.get("/health")
 async def health():
@@ -2001,6 +2304,7 @@ async def health():
         "models_loaded": {
             "whisper_status": "✅ loaded" if whisper_ok else "❌ not loaded",
             "llm_status": "✅ Gemma-3-1B-IT" if llm_ok else "❌ not loaded",
+            "mix_llm_status": "✅ Qwen2.5-3B (Hinglish)" if mix_model is not None else "⚠️ Fallback to Gemma-3-1B",
             "tts_status": tts_status,
             "voice_mode": "native Indian accent",
         },
@@ -2072,190 +2376,189 @@ async def upload_chunk(
             raise HTTPException(500, f"Transcription failed: {e}")
         _t_stt = time.time() - _t_stt_start
         
-        # Language detection
-        detected_lang = _detect_lang_from_text_and_whisper(user_text, whisper_lang)
-        
-        # Check for language override request in the transcribed text
+        # Language detection — always check commands first, then use override or auto-detect
         lower_text = user_text.lower()
-        hinglish_triggers = [
-            "talk to me in hinglish", "speak hinglish", "mix hindi english",
-            "hinglish mein bolo", "hinglish me baat karo", "mixed hindi",
-            "hindi english mix", "hindi aur english", "mix karo",
-            "dono language", "both languages", "talk in mixed",
-            "speak in mixed", "mixed language", "hindi and english",
-            "english and hindi", "mixer hindi", "mixer english",
+        HINGLISH_CMDS = [
+            "talk to me in hinglish", "speak hinglish", "hinglish mein bolo",
+            "mix hindi english", "hindi english mix", "dono language mein bolo",
         ]
-        if any(phrase in lower_text for phrase in hinglish_triggers):
+        ENGLISH_CMDS = ["only english", "speak english", "english mein bolo", "sirf english"]
+        HINDI_CMDS   = ["only hindi", "sirf hindi", "hindi mein bolo"]
+        AUTO_CMDS    = ["auto mode", "auto detect", "normal mode"]
+
+        if any(p in lower_text for p in HINGLISH_CMDS) or _is_hinglish_request_by_keywords(lower_text):
             set_session_lang_override(session_id, "mix")
-            set_session_hinglish_active(session_id, True)  # ← ACTIVATE LoRA MODEL
             detected_lang = "mix"
-            print(f"   🔀 Hinglish mode activated for session + LoRA model engaged")
-        elif any(phrase in lower_text for phrase in ["talk to me in english", "speak english", "english mein bolo", "only english"]):
+            print(f"   🔀 Persistent Hinglish mode SET")
+        elif any(p in lower_text for p in ENGLISH_CMDS):
             set_session_lang_override(session_id, "en")
             detected_lang = "en"
-        elif any(phrase in lower_text for phrase in ["talk to me in hindi", "hindi mein bolo", "only hindi", "sirf hindi"]):
+        elif any(p in lower_text for p in HINDI_CMDS):
             set_session_lang_override(session_id, "hi")
             detected_lang = "hi"
-        elif any(phrase in lower_text for phrase in ["auto mode", "auto detect", "normal mode"]):
+        elif any(p in lower_text for p in AUTO_CMDS):
             set_session_lang_override(session_id, None)
-            print(f"   🔀 Auto-detect mode restored")
+            detected_lang = _detect_lang_from_text_and_whisper(user_text, whisper_lang)
+            print(f"   🔀 Auto-detect mode restored → {detected_lang}")
         else:
             override = get_session_lang_override(session_id)
-            if override:
-                if override == "mix":
-                    # Re-run the 3-rule detection even in mix-override session
-                    # so pure English stays English and pure Hindi stays Hindi
-                    deva_chars = sum(1 for c in user_text if '\u0900' <= c <= '\u097F')
-                    STOP_WORDS = {'a', 'i', 'is', 'it', 'in', 'of', 'to', 'the', 'and', 'or', 'me', 'my'}
-                    latin_words = [
-                        w.strip('?!.,').lower() for w in user_text.split()
-                        if w.strip('?!.,').isascii() and w.strip('?!.,').isalpha()
-                        and len(w.strip('?!.,')) >= 2
-                        and w.strip('?!.,').lower() not in STOP_WORDS
-                    ]
-                    if deva_chars >= 1 and len(latin_words) >= 1:
-                        detected_lang = "mix"
-                    elif deva_chars >= 1:
-                        detected_lang = "hi"
-                    else:
-                        detected_lang = "en"
-                    print(f"   🔒 Override=mix, 3-rule result → '{detected_lang}'")
-                else:
-                    detected_lang = override
-                    print(f"   🔒 Language override active: {override}")
-        
-        print(f"\n   ⚡ [StreamChunk] Transcribed [{detected_lang}]: {user_text}")
+            if override in ("en", "hi"):
+                detected_lang = override
+                print(f"   🔒 Locked to: {override}")
+            elif override == "mix":
+                # Re-detect: pure Devanagari in mix session → use "hi"
+                auto = _detect_lang_from_text_and_whisper(user_text, whisper_lang)
+                detected_lang = "mix" if auto == "mix" else auto
+                print(f"   🔒 Mix override, auto={auto} → {detected_lang}")
+            else:
+                detected_lang = _detect_lang_from_text_and_whisper(user_text, whisper_lang)
+                print(f"   🌐 Auto-detected: {detected_lang}")
+
+
+        # Extract name if user just introduced themselves
+        if not get_session_name(session_id):
+            detected_name = _extract_name_from_text(user_text)
+            if detected_name:
+                set_session_name(session_id, detected_name)
+                print(f"   👤 Name learned: {detected_name}")
+
+        print(f"\n   ⚡ [UploadChunk] Transcribed [{detected_lang}]: {user_text}")
         
         async def generate_audio_stream():
-            _t_inference_start = time.time()  # Track total inference time
+            _t_inference_start = time.time()
             _t_lock_wait_start = time.time()
-            metadata_line = json.dumps({"type": "metadata", "transcription": user_text, "lang": detected_lang, "model_used": get_session_model_used(session_id)}) + "\n"
-            yield metadata_line + " " * max(0, 64 - len(metadata_line))
             
-            # Pre-fetch session history before acquiring lock (read-only, thread-safe)
             history = list(get_session(session_id))
-            
-            # Step 1: LLM under lock (fast, ~190ms, MUST NOT block TTS)
             if _inference_lock is None:
-                raise RuntimeError("_inference_lock not initialized on startup")
-            async with _inference_lock:
-                _t_lock_acquired = time.time()
-                _t_lock_wait = _t_lock_acquired - _t_lock_wait_start
-                print(f"   ⏱️  Lock wait: {_t_lock_wait:.2f}s")
-                system_prompt = SYSTEM_PROMPTS_FOR_LANG.get(detected_lang, SYSTEM_PROMPTS_FOR_LANG["en"])
+                raise RuntimeError("Server not fully initialized")
                 
-                loop = asyncio.get_event_loop()
-                _t_llm_start = time.time()
-                llm_sentences = await loop.run_in_executor(
-                    None,
-                    lambda: list(_stream_llm_to_tts(system_prompt, user_text, detected_lang, history, session_id=session_id))
-                )
-                _t_llm = time.time() - _t_llm_start
-                print(f"      LLM generated {len(llm_sentences)} sentence(s) in {_t_llm:.2f}s")
-                
-                # CRITICAL FIX: If LLM returns nothing or all sentences were filtered, use fallback
-                if not llm_sentences or all(len(s.strip()) == 0 for s in llm_sentences):
-                    print(f"   ⚠️  LLM returned empty — using factual fallback for {detected_lang}")
-                    fallback_text = FALLBACKS.get(detected_lang, FALLBACKS["en"])
-                    llm_sentences = [fallback_text]
-                
-                llm_text_full = " ".join(llm_sentences)
+            try:
+                async with _inference_lock:
+                    _t_lock_wait = time.time() - _t_lock_wait_start
+                    system_prompt = SYSTEM_PROMPTS_FOR_LANG.get(detected_lang, SYSTEM_PROMPTS_FOR_LANG["en"])
+                    
+                    pinned = _build_pinned_context(session_id, detected_lang) if session_id else ""
+                    if pinned:
+                        system_prompt = pinned + system_prompt
+                    
+                    loop = asyncio.get_event_loop()
+                    _t_llm_start = time.time()
+                    
+                    llm_sentences = await loop.run_in_executor(
+                        None,
+                        lambda: list(_stream_llm_to_tts(system_prompt, user_text, detected_lang, history, session_id=session_id))
+                    )
+                    _t_llm = time.time() - _t_llm_start
+                    
+                    if not llm_sentences or all(len(s.strip()) == 0 for s in llm_sentences):
+                        llm_sentences = [FALLBACKS.get(detected_lang, FALLBACKS["en"])]
+                    
+                    llm_text_full = " ".join(s for s in llm_sentences if s.strip())
+                    if detected_lang == "mix":
+                        llm_text_full = " ".join(s for s in llm_sentences if s.strip())
+                        
                 add_to_session(session_id, "user", user_text)
                 add_to_session(session_id, "assistant", llm_text_full.strip())
-            # Lock released — Turn 2 can now start LLM immediately
-            
-            first_chunk_sent = False
-            _t_tts_total = 0.0  # Track total TTS generation time
-            
-            try:
-                # FIX #5: TEMPORARY DIAGNOSTIC — remove after confirming Hindi TTS works
-                print(f"   🔍 DIAG: llm_sentences={llm_sentences}, detected_lang={detected_lang}")
-                if detected_lang == "hi" and (not llm_sentences or all(not s.strip() for s in llm_sentences)):
-                    print(f"   🔍 DIAG: Forcing Hindi fallback sentence for TTS test")
-                    llm_sentences = [FALLBACKS["hi"]]
                 
-                for s_idx, sentence in enumerate(llm_sentences):
-                    if not sentence.strip():
-                        continue
-                    tts_text = clean_for_tts(sentence, detected_lang)
-                    if not tts_text:
-                        continue
-                    
-                    print(f"      [TTS→Stream] {tts_text[:60]}...")
-                    
-                    # Step 2: TTS under semaphore (non-blocking — event loop stays free)
-                    if _tts_semaphore is None:
-                        raise RuntimeError("_tts_semaphore not initialized on startup")
-                    async with _tts_semaphore:
-                        _t_tts_start = time.time()
-                        loop = asyncio.get_event_loop()
-                        audio = None
+                # YIELD METADATA AS JSON LINE *AFTER* LLM SO MODEL_USED IS CORRECT
+                import json
+                metadata_line = json.dumps({"type": "metadata", "transcription": user_text, "lang": detected_lang, "model_used": get_session_model_used(session_id)}) + "\n"
+                yield metadata_line.encode('utf-8')
+                
+            except Exception as e_llm:
+                print(f"   ❌ LLM Error: {e_llm}")
+                llm_sentences = [FALLBACKS.get(detected_lang, FALLBACKS["en"])]
+                _t_llm = time.time() - _t_llm_start
+                _t_lock_wait = time.time() - _t_lock_wait_start
+                import json
+                metadata_line = json.dumps({"type": "metadata", "transcription": user_text, "lang": detected_lang, "model_used": "Error"}) + "\n"
+                yield metadata_line.encode('utf-8')
+
+            first_chunk_sent = False
+            sent_sentences = set()
+            _t_tts_total = 0.0
+            
+            for s_idx, sentence in enumerate(llm_sentences):
+                sentence = sentence.strip()
+                if not sentence:
+                    continue
+                tts_text = clean_for_tts(sentence, detected_lang)
+                if not tts_text:
+                    continue
+                
+                async with _tts_semaphore:
+                    _t_tts_start = time.time()
+                    try:
+                        audio = await loop.run_in_executor(
+                            None, _tts_generate_sync, tts_text, detected_lang, tts_model_type
+                        )
+                        _t_tts_total += time.time() - _t_tts_start
+                    except Exception as e_tts:
+                        print(f"   ❌ TTS chunk error: {e_tts}")
                         try:
-                            print(f"      [TTS→Stream] Submitting to executor: text='{tts_text[:40]}', lang={detected_lang}")
                             audio = await loop.run_in_executor(
-                                None, _tts_generate_sync, tts_text, detected_lang, tts_model_type
+                                None, _tts_generate_sync, 
+                                FALLBACKS.get(detected_lang, FALLBACKS["en"]), 
+                                detected_lang, tts_model_type
                             )
-                            _t_tts_dur = time.time() - _t_tts_start
-                            _t_tts_total += _t_tts_dur
-                            print(f"      [TTS→Stream] ✅ Executor completed in {_t_tts_dur:.2f}s, audio_len={len(audio) if audio is not None else 'None'}")
-                        except Exception as e_tts:
-                            import traceback
-                            print(f"         ❌ TTS EXCEPTION for text='{tts_text[:40]}': {e_tts}")
-                            traceback.print_exc()
-                            # FIX #1: Don't silently continue — yield fallback audio via English TTS
-                            try:
-                                fallback_tts = "Sorry, could not generate Hindi audio."
-                                audio = await loop.run_in_executor(
-                                    None, _tts_generate_sync, fallback_tts, "en", tts_model_type
-                                )
-                                print(f"      [TTS→Stream] ✅ Fallback English TTS succeeded")
-                            except Exception as e_fb:
-                                print(f"      [TTS→Stream] ❌ Fallback TTS also failed: {e_fb}")
-                                audio = None
+                        except:
+                            continue
+                
+                if audio is None or len(audio) == 0:
+                    continue
                     
-                    if audio is None or len(audio) == 0:
+                # Add tiny 50ms silence between sentences
+                import numpy as np
+                silence = np.zeros(int(TTS_SAMPLE_RATE * 0.05), dtype=np.float32)
+                audio = np.concatenate([audio, silence])
+                
+                chunk_size = int(TTS_SAMPLE_RATE * 0.2)
+                for chunk_start in range(0, len(audio), chunk_size):
+                    chunk = audio[chunk_start:chunk_start + chunk_size]
+                    # Skip pure-silence chunks (saves bandwidth and prevents client confusion)
+                    chunk_rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
+                    if chunk_rms < 0.0008:  # Much lower — was skipping quiet speech parts like fricatives (s, f, h sounds)
                         continue
+                    chunk_int16 = (np.clip(chunk, -1.0, 1.0) * 32767).astype(np.int16)
+                    audio_bytes = chunk_int16.tobytes()
+                    audio_compressed, compression_method, checksum = compress_audio(audio_bytes)
                     
-                    # Stream audio in 200ms chunks (increased from 100ms)
-                    # At 24kHz: 200ms = 4800 samples
-                    # Larger chunks have real compression ratios (~2-3x) instead of 109x
-                    chunk_size_samples = int(TTS_SAMPLE_RATE * 200 / 1000)
-                    for chunk_start in range(0, len(audio), chunk_size_samples):
-                        chunk = audio[chunk_start:chunk_start + chunk_size_samples]
-                        chunk_int16 = (np.clip(chunk, -1.0, 1.0) * 32767).astype(np.int16)
-                        audio_bytes = chunk_int16.tobytes()
-                        audio_compressed, compression_method, checksum = compress_audio(audio_bytes)
-                        
-                        payload = {
-                            "type": "audio",
-                            "format": "int16",
-                            "text": sentence if not first_chunk_sent else "",
-                            "compression": compression_method,
-                            "checksum": checksum,
-                            "audio_size": len(audio_compressed),
-                            "model_used": get_session_model_used(session_id),
-                        }
-                        
-                        # Add timing information to first chunk ONLY
-                        if not first_chunk_sent:
-                            time_in_gen = time.time() - _t_inference_start
-                            payload["stt_time"] = round(_t_stt, 4)
-                            payload["llm_time"] = round(_t_llm, 4)
-                            payload["tts_time"] = round(_t_tts_total, 4)
-                            payload["lock_wait"] = round(_t_lock_wait, 4)
-                            payload["overhead"] = round(max(0.0, time_in_gen - _t_llm - _t_tts_total - _t_lock_wait), 4)
-                            payload["compression_method"] = compression_method
-                            payload["uncompressed_size"] = len(audio_bytes)
-                            payload["compressed_size"] = len(audio_compressed)
-                            payload["compression_ratio"] = round(len(audio_bytes) / len(audio_compressed), 2) if len(audio_compressed) > 0 else 0
-                            first_chunk_sent = True
-                        
-                        yield json.dumps(payload) + "\n"
-                        yield audio_compressed
-            finally:
-                yield json.dumps({"type": "done", "session_id": session_id, "model_used": get_session_model_used(session_id)}) + "\n"
-                print(f"      ✅ Stream complete")
-        
+                    text_to_send = sentence if sentence not in sent_sentences else ""
+                    sent_sentences.add(sentence)
+                    
+                    payload = {
+                        "type": "audio",
+                        "format": "int16",
+                        "text": text_to_send,
+                        "compression": compression_method,
+                        "checksum": checksum,
+                        "audio_size": len(audio_compressed),
+                        "model_used": get_session_model_used(session_id),
+                    }
+                    if not first_chunk_sent:
+                        t_now = time.time() - _t_inference_start
+                        _t_stt_val = _t_stt if '_t_stt' in locals() else 0.5
+                        payload.update({
+                            "stt_time": round(_t_stt_val, 4),
+                            "llm_time": round(_t_llm, 4),
+                            "tts_time": round(_t_tts_total, 4),
+                            "lock_wait": round(_t_lock_wait, 4),
+                            "overhead": round(max(0, t_now - _t_llm - _t_tts_total - _t_lock_wait), 4),
+                            "compression_method": compression_method,
+                            "uncompressed_size": len(audio_bytes),
+                            "compressed_size": len(audio_compressed),
+                            "compression_ratio": round(len(audio_bytes) / max(len(audio_compressed), 1), 2),
+                        })
+                        first_chunk_sent = True
+                    
+                    payload_str = json.dumps(payload) + "\n"
+                    yield payload_str.encode('utf-8')
+                    yield audio_compressed
+            
+            # Signal client that streaming is complete
+            done_payload = json.dumps({"type": "done", "session_id": session_id}) + "\n"
+            yield done_payload.encode('utf-8')
+
         return StreamingResponse(
             generate_audio_stream(),
             media_type="application/octet-stream",
@@ -2333,197 +2636,187 @@ async def stream_audio(
     _t_stt = time.time() - _t_stt_start
     _t_overhead = time.time() - _t_start - _t_stt
 
-    # Step 3: Determine Language
-    detected_lang = _detect_lang_from_text_and_whisper(user_text, whisper_lang)
-    
-    # Check for language override request in the transcribed text
+    # Step 3: Determine Language — check commands first, then override/auto-detect
     lower_text = user_text.lower()
-    hinglish_triggers = [
-        "talk to me in hinglish", "speak hinglish", "mix hindi english",
-        "hinglish mein bolo", "hinglish me baat karo", "mixed hindi",
-        "hindi english mix", "hindi aur english", "mix karo",
-        "dono language", "both languages", "talk in mixed",
-        "speak in mixed", "mixed language", "hindi and english",
-        "english and hindi", "mixer hindi", "mixer english",
+    HINGLISH_CMDS = [
+        "talk to me in hinglish", "speak hinglish", "hinglish mein bolo",
+        "mix hindi english", "hindi english mix", "dono language mein bolo",
     ]
-    if any(phrase in lower_text for phrase in hinglish_triggers):
+    ENGLISH_CMDS = ["only english", "speak english", "english mein bolo", "sirf english"]
+    HINDI_CMDS   = ["only hindi", "sirf hindi", "hindi mein bolo"]
+    AUTO_CMDS    = ["auto mode", "auto detect", "normal mode"]
+
+    if any(p in lower_text for p in HINGLISH_CMDS) or _is_hinglish_request_by_keywords(lower_text):
         set_session_lang_override(session_id, "mix")
-        set_session_hinglish_active(session_id, True)  # ← ACTIVATE LoRA MODEL
         detected_lang = "mix"
-        print(f"   🔀 Hinglish mode activated for session + LoRA model engaged")
-    elif any(phrase in lower_text for phrase in ["talk to me in english", "speak english", "english mein bolo", "only english"]):
+        print(f"   🔀 Persistent Hinglish mode SET")
+    elif any(p in lower_text for p in ENGLISH_CMDS):
         set_session_lang_override(session_id, "en")
         detected_lang = "en"
-    elif any(phrase in lower_text for phrase in ["talk to me in hindi", "hindi mein bolo", "only hindi", "sirf hindi"]):
+    elif any(p in lower_text for p in HINDI_CMDS):
         set_session_lang_override(session_id, "hi")
         detected_lang = "hi"
-    elif any(phrase in lower_text for phrase in ["auto mode", "auto detect", "normal mode"]):
+    elif any(p in lower_text for p in AUTO_CMDS):
         set_session_lang_override(session_id, None)
-        print(f"   🔀 Auto-detect mode restored")
+        detected_lang = _detect_lang_from_text_and_whisper(user_text, whisper_lang)
+        print(f"   🔀 Auto-detect mode restored → {detected_lang}")
     else:
         override = get_session_lang_override(session_id)
-        if override:
-            if override == "mix":
-                # Re-run the 3-rule detection even in mix-override session
-                # so pure English stays English and pure Hindi stays Hindi
-                deva_chars = sum(1 for c in user_text if '\u0900' <= c <= '\u097F')
-                STOP_WORDS = {'a', 'i', 'is', 'it', 'in', 'of', 'to', 'the', 'and', 'or', 'me', 'my', 'you', 'we'}
-                latin_words = [
-                    w.strip('?!.,').lower() for w in user_text.split()
-                    if w.strip('?!.,').isascii() and w.strip('?!.,').isalpha()
-                    and len(w.strip('?!.,')) >= 2
-                    and w.strip('?!.,').lower() not in STOP_WORDS
-                ]
-                if deva_chars >= 1 and len(latin_words) >= 1:
-                    detected_lang = "mix"
-                elif deva_chars >= 1:
-                    detected_lang = "hi"
-                else:
-                    detected_lang = "en"
-                print(f"   🔒 Override=mix, 3-rule result → '{detected_lang}'")
-            else:
-                detected_lang = override
-                print(f"   🔒 Language override active: {override}")
+        if override in ("en", "hi"):
+            detected_lang = override
+            print(f"   🔒 Locked to: {override}")
+        elif override == "mix":
+            auto = _detect_lang_from_text_and_whisper(user_text, whisper_lang)
+            detected_lang = "mix" if auto == "mix" else auto
+            print(f"   🔒 Mix override, auto={auto} → {detected_lang}")
+        else:
+            detected_lang = _detect_lang_from_text_and_whisper(user_text, whisper_lang)
+            print(f"   🌐 Auto-detected: {detected_lang}")
 
-    print(f"\n   ⚡ [Stream] Transcribed [{detected_lang}]: {user_text}")
+    # Extract name if user just introduced themselves
+    if not get_session_name(session_id):
+        detected_name = _extract_name_from_text(user_text)
+        if detected_name:
+            set_session_name(session_id, detected_name)
+            print(f"   👤 Name learned: {detected_name}")
+
+    print(f"\n   ⚡ [StreamChunk] Transcribed [{detected_lang}]: {user_text}")
 
     async def generate_audio_stream():
         _t_inference_start = time.time()
         _t_lock_wait_start = time.time()
-        print(f"   🔍 [STREAM DEBUG] generate_audio_stream started for session {session_id[:8]}")
-        metadata_line = json.dumps({"type": "metadata", "transcription": user_text, "lang": detected_lang, "model_used": get_session_model_used(session_id)}) + "\n"
-        yield metadata_line + " " * max(0, 64 - len(metadata_line))
-        print(f"   🔍 [STREAM DEBUG] Metadata yielded, now acquiring inference lock")
         
-        # Pre-fetch session history before acquiring lock (read-only, thread-safe)
         history = list(get_session(session_id))
-        
-        # Step 1: LLM under lock (fast, ~190ms, MUST NOT block TTS)
-        print(f"   🔍 [STREAM DEBUG] Waiting for inference lock...")
         if _inference_lock is None:
-            print(f"   ❌ ERROR: _inference_lock is None!")
-            raise RuntimeError("_inference_lock not initialized on startup")
-        async with _inference_lock:
-            _t_lock_wait = time.time() - _t_lock_wait_start
-            print(f"   🔍 [STREAM DEBUG] ✅ Acquired inference lock after {_t_lock_wait:.3f}s")
-            system_prompt = SYSTEM_PROMPTS_FOR_LANG.get(detected_lang, SYSTEM_PROMPTS_FOR_LANG["en"])
+            raise RuntimeError("Server not fully initialized")
             
-            loop = asyncio.get_event_loop()
-            _t_llm_start = time.time()
-            print(f"   🔍 [STREAM DEBUG] Submitting LLM to executor...")
-            llm_sentences = await loop.run_in_executor(
-                None,
-                lambda: list(_stream_llm_to_tts(system_prompt, user_text, detected_lang, history, session_id=session_id))
-            )
-            _t_llm = time.time() - _t_llm_start
-            print(f"   🔍 [STREAM DEBUG] ✅ LLM executor completed in {_t_llm:.2f}s, got {len(llm_sentences)} sentences")
-            
-            # CRITICAL FIX: If LLM returns nothing or all sentences were filtered, use fallback
-            if not llm_sentences or all(len(s.strip()) == 0 for s in llm_sentences):
-                print(f"   ⚠️  LLM returned empty — using factual fallback for {detected_lang}")
-                fallback_text = FALLBACKS.get(detected_lang, FALLBACKS["en"])
-                llm_sentences = [fallback_text]
-            
-            llm_text_full = " ".join(llm_sentences)
+        try:
+            async with _inference_lock:
+                _t_lock_wait = time.time() - _t_lock_wait_start
+                system_prompt = SYSTEM_PROMPTS_FOR_LANG.get(detected_lang, SYSTEM_PROMPTS_FOR_LANG["en"])
+                
+                pinned = _build_pinned_context(session_id, detected_lang) if session_id else ""
+                if pinned:
+                    system_prompt = pinned + system_prompt
+                
+                loop = asyncio.get_event_loop()
+                _t_llm_start = time.time()
+                
+                llm_sentences = await loop.run_in_executor(
+                    None,
+                    lambda: list(_stream_llm_to_tts(system_prompt, user_text, detected_lang, history, session_id=session_id))
+                )
+                _t_llm = time.time() - _t_llm_start
+                
+                if not llm_sentences or all(len(s.strip()) == 0 for s in llm_sentences):
+                    llm_sentences = [FALLBACKS.get(detected_lang, FALLBACKS["en"])]
+                
+                llm_text_full = " ".join(s for s in llm_sentences if s.strip())
+                if detected_lang == "mix":
+                    llm_text_full = " ".join(s for s in llm_sentences if s.strip())
+                    
             add_to_session(session_id, "user", user_text)
             add_to_session(session_id, "assistant", llm_text_full.strip())
-        # Lock released — Turn 2 can now start LLM immediately
-        
-        first_chunk_sent = False
-        _t_tts_total = 0.0  # Track total TTS generation time
-        
-        try:
-            # FIX #5: TEMPORARY DIAGNOSTIC — remove after confirming Hindi TTS works
-            print(f"   🔍 DIAG: llm_sentences={llm_sentences}, detected_lang={detected_lang}")
-            if detected_lang == "hi" and (not llm_sentences or all(not s.strip() for s in llm_sentences)):
-                print(f"   🔍 DIAG: Forcing Hindi fallback sentence for TTS test")
-                llm_sentences = [FALLBACKS["hi"]]
             
-            for s_idx, sentence in enumerate(llm_sentences):
-                if not sentence.strip():
-                    continue
-                tts_text = clean_for_tts(sentence, detected_lang)
-                if not tts_text:
-                    continue
-                
-                print(f"      [TTS→Stream] {tts_text[:60]}...")
-                print(f"   🔍 [STREAM DEBUG] Waiting for TTS semaphore...")
-                
-                # Step 2: TTS under semaphore (non-blocking — event loop stays free)
-                if _tts_semaphore is None:
-                    print(f"   ❌ ERROR: _tts_semaphore is None!")
-                    raise RuntimeError("_tts_semaphore not initialized on startup")
-                async with _tts_semaphore:
-                    print(f"   🔍 [STREAM DEBUG] ✅ Acquired TTS semaphore")
-                    _t_tts_start = time.time()
-                    loop = asyncio.get_event_loop()
-                    audio = None
+            # YIELD METADATA AS JSON LINE *AFTER* LLM SO MODEL_USED IS CORRECT
+            import json
+            metadata_line = json.dumps({"type": "metadata", "transcription": user_text, "lang": detected_lang, "model_used": get_session_model_used(session_id)}) + "\n"
+            yield metadata_line.encode('utf-8')
+            
+        except Exception as e_llm:
+            print(f"   ❌ LLM Error: {e_llm}")
+            llm_sentences = [FALLBACKS.get(detected_lang, FALLBACKS["en"])]
+            _t_llm = time.time() - _t_llm_start
+            _t_lock_wait = time.time() - _t_lock_wait_start
+            import json
+            metadata_line = json.dumps({"type": "metadata", "transcription": user_text, "lang": detected_lang, "model_used": "Error"}) + "\n"
+            yield metadata_line.encode('utf-8')
+
+        first_chunk_sent = False
+        sent_sentences = set()
+        _t_tts_total = 0.0
+        
+        for s_idx, sentence in enumerate(llm_sentences):
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+            tts_text = clean_for_tts(sentence, detected_lang)
+            if not tts_text:
+                continue
+            
+            async with _tts_semaphore:
+                _t_tts_start = time.time()
+                try:
+                    audio = await loop.run_in_executor(
+                        None, _tts_generate_sync, tts_text, detected_lang, tts_model_type
+                    )
+                    _t_tts_total += time.time() - _t_tts_start
+                except Exception as e_tts:
+                    print(f"   ❌ TTS chunk error: {e_tts}")
                     try:
-                        print(f"   🔍 [STREAM DEBUG] Submitting TTS to executor, text='{tts_text[:40]}', lang={detected_lang}")
                         audio = await loop.run_in_executor(
-                            None, _tts_generate_sync, tts_text, detected_lang, tts_model_type
+                            None, _tts_generate_sync, 
+                            FALLBACKS.get(detected_lang, FALLBACKS["en"]), 
+                            detected_lang, tts_model_type
                         )
-                        _t_tts_dur = time.time() - _t_tts_start
-                        _t_tts_total += _t_tts_dur
-                        print(f"   🔍 [STREAM DEBUG] ✅ TTS executor completed in {_t_tts_dur:.2f}s, audio_len={len(audio) if audio is not None else 'None'}")
-                    except Exception as e_tts:
-                        import traceback
-                        print(f"         ❌ TTS EXCEPTION for text='{tts_text[:40]}': {e_tts}")
-                        traceback.print_exc()
-                        # FIX #1: Don't silently continue — yield fallback audio via English TTS
-                        try:
-                            fallback_tts = "Sorry, could not generate Hindi audio."
-                            audio = await loop.run_in_executor(
-                                None, _tts_generate_sync, fallback_tts, "en", tts_model_type
-                            )
-                            print(f"   ✅ Fallback English TTS succeeded")
-                        except Exception as e_fb:
-                            print(f"   ❌ Fallback TTS also failed: {e_fb}")
-                            audio = None
+                    except:
+                        continue
+            
+            if audio is None or len(audio) == 0:
+                continue
                 
-                if audio is None or len(audio) == 0:
+            # Add tiny 50ms silence between sentences
+            import numpy as np
+            silence = np.zeros(int(TTS_SAMPLE_RATE * 0.05), dtype=np.float32)
+            audio = np.concatenate([audio, silence])
+            
+            chunk_size = int(TTS_SAMPLE_RATE * 0.2)
+            for chunk_start in range(0, len(audio), chunk_size):
+                chunk = audio[chunk_start:chunk_start + chunk_size]
+                # Skip pure-silence chunks (saves bandwidth and prevents client confusion)
+                chunk_rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
+                if chunk_rms < 0.0008:  # Much lower — was skipping quiet speech parts like fricatives (s, f, h sounds)
                     continue
+                chunk_int16 = (np.clip(chunk, -1.0, 1.0) * 32767).astype(np.int16)
+                audio_bytes = chunk_int16.tobytes()
+                audio_compressed, compression_method, checksum = compress_audio(audio_bytes)
                 
-                # Stream audio in 200ms chunks (increased from 100ms)
-                # At 24kHz: 200ms = 4800 samples
-                # Larger chunks have real compression ratios (~2-3x) instead of 109x
-                chunk_size_samples = int(TTS_SAMPLE_RATE * 200 / 1000)
-                for chunk_start in range(0, len(audio), chunk_size_samples):
-                    chunk = audio[chunk_start:chunk_start + chunk_size_samples]
-                    chunk_int16 = (np.clip(chunk, -1.0, 1.0) * 32767).astype(np.int16)
-                    audio_bytes = chunk_int16.tobytes()
-                    audio_compressed, compression_method, checksum = compress_audio(audio_bytes)
-                    
-                    payload = {
-                        "type": "audio",
-                        "format": "int16",
-                        "text": sentence if not first_chunk_sent else "",
-                        "compression": compression_method,
-                        "checksum": checksum,
-                        "audio_size": len(audio_compressed),
-                    }
-                    
-                    # Add timing information to first chunk ONLY
-                    if not first_chunk_sent:
-                        time_in_gen = time.time() - _t_inference_start
-                        payload["stt_time"] = round(_t_stt, 4)
-                        payload["llm_time"] = round(_t_llm, 4)
-                        payload["tts_time"] = round(_t_tts_total, 4)
-                        payload["lock_wait"] = round(_t_lock_wait, 4)
-                        payload["overhead"] = round(max(0.0, time_in_gen - _t_llm - _t_tts_total - _t_lock_wait), 4)
-                        payload["compression_method"] = compression_method
-                        payload["uncompressed_size"] = len(audio_bytes)
-                        payload["compressed_size"] = len(audio_compressed)
-                        payload["compression_ratio"] = round(len(audio_bytes) / len(audio_compressed), 2) if len(audio_compressed) > 0 else 0
-                        first_chunk_sent = True
-                    
-                    yield json.dumps(payload) + "\n"
-                    yield audio_compressed
-        finally:
-            print(f"   🔍 [STREAM DEBUG] Finally block - sending done message")
-            yield json.dumps({"type": "done", "session_id": session_id, "model_used": get_session_model_used(session_id)}) + "\n"
-            print(f"      ✅ Stream complete")
-    
+                text_to_send = sentence if sentence not in sent_sentences else ""
+                sent_sentences.add(sentence)
+                
+                payload = {
+                    "type": "audio",
+                    "format": "int16",
+                    "text": text_to_send,
+                    "compression": compression_method,
+                    "checksum": checksum,
+                    "audio_size": len(audio_compressed),
+                    "model_used": get_session_model_used(session_id),
+                }
+                if not first_chunk_sent:
+                    t_now = time.time() - _t_inference_start
+                    _t_stt_val = _t_stt if '_t_stt' in locals() else 0.5
+                    payload.update({
+                        "stt_time": round(_t_stt_val, 4),
+                        "llm_time": round(_t_llm, 4),
+                        "tts_time": round(_t_tts_total, 4),
+                        "lock_wait": round(_t_lock_wait, 4),
+                        "overhead": round(max(0, t_now - _t_llm - _t_tts_total - _t_lock_wait), 4),
+                        "compression_method": compression_method,
+                        "uncompressed_size": len(audio_bytes),
+                        "compressed_size": len(audio_compressed),
+                        "compression_ratio": round(len(audio_bytes) / max(len(audio_compressed), 1), 2),
+                    })
+                    first_chunk_sent = True
+                
+                payload_str = json.dumps(payload) + "\n"
+                yield payload_str.encode('utf-8')
+                yield audio_compressed
+        
+        # Signal client that streaming is complete
+        done_payload = json.dumps({"type": "done", "session_id": session_id}) + "\n"
+        yield done_payload.encode('utf-8')
+
     return StreamingResponse(generate_audio_stream(), media_type="application/x-ndjson")
 
 @app.post("/process_audio")
@@ -2574,48 +2867,9 @@ async def process_audio(
         except Exception as e:
             raise HTTPException(500, f"Transcription failed: {e}")
 
-        # Step 3: Determine language with Devanagari script override
-        # NEW: Script analysis overrides Whisper for Hindi (fixes Indian-accented Hindi → 'en' misdetection)
-        # Count Devanagari chars directly — if ANY exist, it IS Hindi regardless of Whisper's lang tag
-        deva_count = sum(1 for c in user_text if '\u0900' <= c <= '\u097F')
-        if deva_count >= 2:
-            # Devanagari script present → definitively Hindi, Whisper was wrong
-            detected_lang = "hi"
-            print(f"   ℹ️  Devanagari chars ({deva_count}) override Whisper lang='{whisper_lang}' → hi")
-        else:
-            # No Devanagari — use existing Whisper + text analysis logic
-            if whisper_lang in ("hi", "ur", "ne", "mr"):
-                lang_from_whisper = "hi"
-            else:
-                lang_from_whisper = "en"
-
-            # Refine using text analysis (ONLY for identifying Hinglish, not Hindi vs English)
-            lang_from_text = detect_language(user_text)
-
-            # FIX #4: Handle all cross-language cases consistently
-            if lang_from_whisper == "en" and lang_from_text == "hi":
-                # Text says Hindi but Whisper heard English audio → trust Whisper (text might be hallucinated)
-                detected_lang = "en"
-                print(f"   ℹ️  Whisper→en (audio authority), text→hi (rejected as hallucination)")
-            elif lang_from_text == "mix" and lang_from_whisper == "en":
-                # Text detected Hinglish markers in English audio → upgrade to mix
-                detected_lang = "mix"
-                print(f"   ℹ️  Whisper→en + text has Hinglish markers → using mix")
-            elif lang_from_whisper == "hi" and lang_from_text == "mix":
-                # Whisper detected Hindi audio but text has Latin Hinglish markers
-                # FIX #4b: Only upgrade to mix if there are STRONG Hinglish signals (2+ keywords)
-                # This prevents false positives when Hindi text contains names/words with Latin chars
-                words = {w.strip('?!.,;:\'"()[]') for w in user_text.lower().split()}
-                hinglish_hits = len(words & HINGLISH_KEYWORDS)
-                if hinglish_hits >= 2:
-                    detected_lang = "mix"
-                    print(f"   ℹ️  Whisper→hi + strong Hinglish ({hinglish_hits} keywords) → using mix for TTS")
-                else:
-                    detected_lang = "hi"
-                    print(f"   ℹ️  Whisper→hi, weak Latin markers ({hinglish_hits} keywords) → staying Hindi")
-            else:
-                detected_lang = lang_from_whisper
-
+        # Step 3: Determine language using the same detection as streaming endpoints
+        # BUG #3 FIX: Use consistent language detection across all endpoints
+        detected_lang = _detect_lang_from_text_and_whisper(user_text, whisper_lang)
         print(f"   ✅ Transcribed [{detected_lang}]: {user_text}")
 
         # FIX #1: Wrap LLM + TTS in inference semaphore to prevent concurrent request OOM
@@ -2736,7 +2990,7 @@ def _tts_generate_sync(tts_text_arg: str, detected_lang_arg: str, tts_model_type
         # 8 steps still fast (~0.8-1.2s) but produces natural, clear output
         # Speed: 1.0 natural speech rate (0.90 sounded robotic/slow)
         num_step_val = 8    # REDUCED from 10 → 8 (saves 150-250ms per call, no quality loss at 8)
-        speed_val = 1.0     # CHANGED from 0.85 → 1.0 (natural pace, shorter synthesis time)
+        speed_val = 0.82    # Slower, more natural speech pace
         
         print(f"   🔊 _tts_generate_sync: text='{tts_text_arg[:30]}', lang={detected_lang_arg}, omni_lang_id={omni_lang_id}, steps={num_step_val}")
         
@@ -2753,7 +3007,7 @@ def _tts_generate_sync(tts_text_arg: str, detected_lang_arg: str, tts_model_type
         else:
             # For natural-sounding Indian voice for both Hindi and English
             # Using simplified parameters that OmniVoice reliably supports
-            instruct = "female, middle-aged, indian accent"  # Core OmniVoice parameters
+            instruct = OMNIVOICE_INSTRUCT_FINAL  # Core OmniVoice parameters
             gen_kwargs["instruct"] = instruct
         
         with torch.inference_mode():
@@ -2772,7 +3026,7 @@ def _tts_generate_sync(tts_text_arg: str, detected_lang_arg: str, tts_model_type
     # TRIM TRAILING SILENCE: Remove excessive padding (OmniVoice generates ~0.5s silence at end)
     # This prevents distorted audio and reduces streaming overhead
     if len(audio) > 0:
-        silence_threshold = 0.003  # CHANGED from 0.005 → 0.003 (less aggressive trimming on short clips)
+        silence_threshold = 0.008  # Higher threshold — 0.003 was cutting speech tail
         # Find last non-silent sample
         last_nonsilent = len(audio) - 1
         for i in range(len(audio) - 1, -1, -1):
@@ -2780,11 +3034,11 @@ def _tts_generate_sync(tts_text_arg: str, detected_lang_arg: str, tts_model_type
                 last_nonsilent = i
                 break
         # Keep audio up to last non-silent sample + small margin (0.15s)
-        margin_samples = int(TTS_SAMPLE_RATE * 0.15)  # CHANGED from 0.1 → 0.15 (keep more tail, prevents cutoff)
+        margin_samples = int(TTS_SAMPLE_RATE * 0.45)  # 450ms tail — prevents any speech cutoff
         audio = audio[:min(len(audio), last_nonsilent + margin_samples)]
     
     # ADD: minimum audio length guard — OmniVoice sometimes generates < 0.2s which is unplayable
-    MIN_AUDIO_SAMPLES = int(TTS_SAMPLE_RATE * 0.25)  # 250ms minimum for playable audio
+    MIN_AUDIO_SAMPLES = int(TTS_SAMPLE_RATE * 0.35)  # 350ms — more stable playback
     if len(audio) < MIN_AUDIO_SAMPLES:
         print(f"   ⚠️  Audio too short ({len(audio)} samples) — padding to minimum {MIN_AUDIO_SAMPLES}")
         audio = np.concatenate([audio, np.zeros(MIN_AUDIO_SAMPLES - len(audio), dtype=np.float32)])
