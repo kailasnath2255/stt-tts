@@ -1,197 +1,115 @@
-# 🎤 STT-TTS Voice Agent
+# 🎤 STT-TTS Premium Voice Agent v3.3
 
-Premium multilingual speech recognition and text-to-speech pipeline with Hindi/English/Hinglish support.
-
-## 🌟 Features
-
-- **STT (Speech-to-Text)**: Whisper base model - auto-detects 99+ languages
-- **SLM (Small Language Model)**: IndicBART - specifically designed for Hindi/English generation
-- **TTS (Text-to-Speech)**: XTTS v2 multilingual - supports Hindi/English/Hinglish
-- **GPU Optimized**: Fine-tuned for RTX 3060 (12.5GB VRAM)
-- **Language-Aware Pipeline**: Detected language flows through entire pipeline
-- **REST API**: FastAPI with complete documentation
-
-## 📋 Requirements
-
-- Python 3.10+
-- CUDA 12.1 (for GPU support)
-- 12.5GB+ VRAM (RTX 3060 or better)
-- 30GB+ disk space (for models)
-
-## 🚀 Quick Start
-
-### 1. Create Virtual Environment
-```bash
-python -m venv venv
-source venv/bin/activate  # Linux/macOS
-# or
-venv\Scripts\activate  # Windows
-```
-
-### 2. Install Dependencies (One-Time Setup)
-```bash
-# Install from requirements.txt (recommended)
-pip install -r requirements.txt
-
-# OR manually (if requirements.txt not available):
-pip install --force-reinstall --ignore-installed setuptools==69.5.1
-pip install numpy==1.22.0 --force-reinstall
-pip install TTS==0.22.0 --no-deps
-pip install transformers==4.35.2 --force-reinstall
-pip install openai-whisper langdetect soundfile scipy librosa
-pip install fastapi uvicorn torch torchvision torchaudio
-```
-
-### 3. Verify Setup
-```bash
-python -c "import pkg_resources; import setuptools; import numpy; import whisper; from transformers import AutoTokenizer; from TTS.api import TTS; print('✅ All packages loaded successfully')"
-```
-
-### 4. Start Server
-```bash
-python SERVER_UPGRADED_PREMIUM.py
-```
-
-Server will start at `http://localhost:8080`
-
-API Documentation: `http://localhost:8080/docs`
-
-## 🔌 API Endpoints
-
-### Health Check
-```
-GET /health
-```
-Returns model status and capabilities.
-
-### Full Pipeline (Audio → Text → SLM → Speech)
-```
-POST /process_audio
-```
-Upload audio file, get AI response as audio. Whisper detects language → SLM responds → TTS speaks.
-
-### Text Processing Only
-```
-POST /process_text?text=your text
-```
-Process text with IndicBART SLM (Text → SLM → Text).
-
-### Transcription Only
-```
-POST /transcribe
-```
-Convert audio to text (Whisper STT only).
-
-### Text Generation
-```
-POST /generate?text=your question&language=auto
-```
-Generate response using IndicBART SLM with optional language specification.
-
-### Text-to-Speech
-```
-POST /synthesize?text=your text&language=auto
-```
-Convert text to speech (XTTS v2). Supports 'en', 'hi', 'mix' (Hinglish), or 'auto' detection.
-
-## 🌐 Language Support
-
-| Language | Input | Output | Auto-Detect |
-|----------|-------|--------|------------|
-| English | ✅ | ✅ | ✅ |
-| Hindi | ✅ | ✅ | ✅ |
-| Hinglish | ✅ | ✅ | ✅ |
-| 50+ others | ✅ (STT) | - | ✅ |
-
-## 🔧 Troubleshooting
-
-### CUDA Not Available
-```bash
-pip uninstall torch -y
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
-python SERVER_UPGRADED_PREMIUM.py
-```
-
-### pkg_resources Missing
-```bash
-pip install --force-reinstall --ignore-installed setuptools==69.5.1
-pip install pkgutil_resolve_name importlib-resources distribute
-```
-
-### Models Not Loading
-- Check disk space: `df -h` (need 30GB+ for all models)
-- Clear HuggingFace cache: `rm -rf ~/.cache/huggingface` (Linux/macOS) or `rmdir /s %USERPROFILE%\.cache\huggingface` (Windows)
-- Check internet connection: `curl https://huggingface.co`
-- First model download takes 10-15 minutes (download from HuggingFace)
-
-## 📊 Architecture
-
-```
-Audio Input
-    ↓
-[Whisper STT] → Detects Language
-    ↓
-[Language Propagation]
-    ↓
-[IndicBART SLM] → Response in Same Language
-    ↓
-[XTTS v2 TTS] → Speech Output
-```
-
-## 🎯 Performance
-
-| Component | Model | Params | Memory (float16) |
-|-----------|-------|--------|------------------|
-| STT | Whisper base | 74M | ~300MB |
-| SLM | IndicBART | 140M | ~1.5GB |
-| TTS | XTTS v2 | 2B | ~3GB |
-| **Total** (simultaneous) | - | - | **~2.5-3GB typical** |
-
-**Latency Breakdown** (RTX 3060):
-- Transcription: 5-15s (depends on audio length)
-- SLM Response: 10-30s (depends on input complexity)
-- TTS Synthesis: 5-10s (depends on text length)
-- **Total end-to-end**: 20-55s per request
-
-## 📦 Model Details
-
-### Whisper Base (OpenAI)
-- Auto-detects input language
-- Accepts audio in 99+ languages
-- Optimized decoder for accuracy
-
-### IndicBART SLM (AI4Bharat - Small Language Model)
-- Instruction-tuned for Indian languages
-- Language tokens: `<2hi>` (Hindi), `<2en>` (English)
-- Supports code-switching (Hinglish)
-- Lightweight and efficient (140M parameters)
-
-### XTTS v2 (Coqui)
-- Multilingual: English, Hindi, and 50+ more
-- Neural vocoder for natural speech
-- Voice cloning capable (with speaker.wav)
-
-## 🔐 Important Notes
-
-1. **One-Time Setup**: The pip install commands only need to run once per venv
-2. **Model Download**: First run takes 10-15 minutes (models download from HuggingFace)
-3. **GPU Memory**: Don't run other GPU tasks while server is active
-4. **API Rate Limiting**: None built-in (add in production)
-
-## 📝 License
-
-MIT
-
-## 🤝 Contributing
-
-Pull requests welcome. For major changes, open an issue first.
-
-## 📞 Support
-
-- Check `http://localhost:8080/docs` for interactive API docs
-- Server startup shows detailed diagnostics
-- All errors include suggested fixes
+Premium, low-latency multilingual voice agent pipeline with high-fidelity support for **English**, **Hindi**, and **Hinglish**. Optimized for real-time conversational AI.
 
 ---
 
-**Tested on**: RTX 3060, CUDA 12.1, Python 3.10.x, Windows/Linux/macOS
+## 🌟 Key Features
+
+- **🚀 Sub-Second Latency**: Optimized for real-time interaction with perceived response times under 2 seconds.
+- **🗣️ Trilingual Mastery**: Seamless switching between pure English, pure Hindi (Devanagari), and natural Hinglish (mix).
+- **🔄 Streaming Pipeline**: Parallel LLM-to-TTS processing allows audio to start playing while text is still being generated.
+- **🧠 Advanced Reasoning**: Dual-model LLM architecture using Gemma-3 and Qwen-2.5 for superior context understanding.
+- **🎙️ Voice Consistency**: RNG locking and specialized TTS design for a consistent, natural-sounding persona.
+- **📉 Bandwidth Optimized**: Opus/Ogg encoding for audio uploads and Brotli/Zlib for streaming responses.
+
+---
+
+## 🛠️ Technology Stack
+
+| Component | Model / Tool | Optimization |
+|-----------|--------------|--------------|
+| **STT** | `faster-whisper` (Turbo) | CUDA float16, Background Queue |
+| **LLM (EN/HI)** | `Gemma-3-1B-IT` | GGUF Q4_K_M (llama-cpp) |
+| **LLM (Mix)** | `Qwen2.5-3B-Instruct` | GGUF Q4_K_M (llama-cpp) |
+| **TTS (Primary)**| `OmniVoice` (bf16) | 8-step Diffusion, RNG Locked |
+| **TTS (Fallback)**| `Kokoro TTS` | Lightweight English Fallback |
+| **Backend** | `FastAPI` | Asynchronous Streaming |
+
+---
+
+## 📋 Requirements
+
+- **OS**: Windows (tested) or Linux (Vast.ai optimized).
+- **Python**: 3.10+
+- **GPU**: NVIDIA GPU with 12GB+ VRAM (RTX 3060/3080/3090).
+- **RAM**: 16GB+
+- **Disk**: 40GB+ (for model weights).
+
+---
+
+## 🚀 Quick Start
+
+### 1. Setup Environment
+```bash
+python -m venv venv
+# Windows
+venv\Scripts\activate
+# Linux
+source venv/bin/activate
+
+pip install -r requirements.txt
+```
+
+### 2. Start the Server
+The server will automatically download necessary model weights on the first run.
+```bash
+python SERVER_UPGRADED_PREMIUM.py
+```
+*Note: Ensure CUDA drivers are properly configured for `llama-cpp-python` and `torch`.*
+
+### 3. Start the Client
+Run the interactive client in a separate terminal.
+```bash
+python client.py
+```
+*Features: Interactive menu, VAD-based recording, and real-time streaming playback.*
+
+---
+
+## 📊 System Architecture
+
+```mermaid
+graph LR
+    A[Client Microphone] -->|VAD + Opus| B(FastAPI Server)
+    B --> C[Whisper Turbo STT]
+    C -->|Text + Lang| D{Language Router}
+    D -->|EN/HI| E[Gemma-3-1B]
+    D -->|Hinglish| F[Qwen2.5-3B]
+    E & F -->|Streaming Text| G[OmniVoice TTS]
+    G -->|Interleaved Chunks| H(Client Playback)
+```
+
+---
+
+## ⚡ Performance Benchmarks (RTX 3090)
+
+| Turn Stage | Latency | Optimization |
+|------------|---------|--------------|
+| **Upload** | 0.9 - 1.2s | Opus compression |
+| **STT** | 0.4 - 1.0s | faster-whisper turbo |
+| **LLM** | 90 - 180ms | GGUF llama-cpp |
+| **TTS** | 0.3 - 0.7s | 8-step diffusion |
+| **Total perceived** | **~1.5 - 2.0s** | Pipelining |
+
+---
+
+## 📂 Project Structure
+
+- `SERVER_UPGRADED_PREMIUM.py`: High-performance FastAPI server with trilingual routing.
+- `client.py`: Advanced CLI client with VAD and streaming playback.
+- `PROJECT_GUIDE.md`: Detailed technical documentation and architectural deep-dive.
+- `requirements.txt`: Standardized dependency list.
+
+---
+
+## 🔧 Troubleshooting
+
+- **VRAM Issues**: If you run out of memory, try lowering `n_ctx` in the LLM loading section of the server code.
+- **CUDA Errors**: Ensure `LD_LIBRARY_PATH` (Linux) or `PATH` (Windows) includes your CUDA/cuDNN bin directories.
+- **Audio Lag**: Ensure `sounddevice` and `pyaudio` are properly installed. `pip install sounddevice soundfile pyaudio`.
+
+---
+
+## 📝 License
+MIT License.

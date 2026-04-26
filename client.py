@@ -111,7 +111,7 @@ except ImportError:
 
 # Configuration
 # Vast.ai Instance: Public IP 220.82.52.202 | Port 34055 (maps to 8080/tcp)
-SERVER_URL = "http://220.82.52.202:33744"
+SERVER_URL = "http://58.224.7.136:41427"
 # Timeout for the full pipeline: Whisper(~3s) + Gemma LLM(~5s) + Kokoro TTS(~5-30s)
 # Set high enough to survive first-call cold-start (model warm-up, cuDNN init, etc.)
 TIMEOUT = 120  # seconds — was 30, raised to 120 to survive cold-start
